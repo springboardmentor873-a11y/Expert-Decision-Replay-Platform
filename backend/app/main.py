@@ -7,19 +7,17 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from jwt.exceptions import InvalidTokenError
-from sqlalchemy.exc import SQLAlchemyError
+from pymongo.errors import PyMongoError
 
 from app.api.v1.router import api_router
 from app.core.config import settings
 from app.core.exceptions import AppError
 from app.core.logging import configure_logging
 from app.db.health import database_is_reachable
+from app.db.seed import seed_database
+from app.db.session import ensure_indexes, get_database
 from app.middleware.request_context import RequestContextMiddleware
 from app.schemas.health import HealthResponse
-
-from app.db.base import Base
-from app.db.seed import seed_database
-from app.db.session import engine
 
 logger = logging.getLogger(__name__)
 
@@ -29,16 +27,15 @@ async def lifespan(_app: FastAPI) -> AsyncIterator[None]:
     configure_logging()
     logger.info("Starting %s (%s)", settings.app_name, settings.environment)
     if settings.environment != "test":
-        # In serverless/production, avoid heavy DDL/reseeding on every cold-start
-        # unless explicitly requested via AUTO_INIT_DB or in development mode
         if settings.should_init_db:
             try:
-                Base.metadata.create_all(bind=engine)
+                db = get_database()
+                ensure_indexes(db)
                 if settings.should_seed_db:
-                    seed_database()
-                logger.info("Database initialized and verified.")
+                    seed_database(db)
+                logger.info("MongoDB initialized and verified.")
             except Exception as e:
-                logger.warning("Database auto-init warning: %s", e)
+                logger.warning("MongoDB auto-init warning: %s", e)
     yield
     logger.info("Shutting down %s", settings.app_name)
 
@@ -84,9 +81,9 @@ def create_app() -> FastAPI:
             content={"code": "invalid_token", "message": "Invalid or expired token", "details": None},
         )
 
-    @application.exception_handler(SQLAlchemyError)
-    async def sqlalchemy_handler(_request: Request, exc: SQLAlchemyError) -> JSONResponse:
-        logger.exception("Database error: %s", exc)
+    @application.exception_handler(PyMongoError)
+    async def pymongo_handler(_request: Request, exc: PyMongoError) -> JSONResponse:
+        logger.exception("MongoDB error: %s", exc)
         return JSONResponse(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             content={"code": "database_error", "message": "Database unavailable", "details": None},

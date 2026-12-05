@@ -1,11 +1,14 @@
-from datetime import datetime, UTC
+from datetime import UTC, datetime
+from typing import Any
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select, or_, and_
-from sqlalchemy.orm import Session
+
+from fastapi import APIRouter, Depends, Query, status
+from pymongo import ASCENDING, DESCENDING
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db, require_role
-from app.core.exceptions import NotFoundError, ForbiddenError
+from app.core.exceptions import ForbiddenError, NotFoundError
+from app.db.base import ci_contains, find_many_docs, find_one_doc, insert_doc, not_deleted, update_doc_fields
 from app.models.decision import Decision, DecisionVersion
 from app.models.identity import Role, User
 from app.models.taxonomy import DecisionCategory, DecisionTag, DecisionTagLink
@@ -32,10 +35,12 @@ router = APIRouter(prefix="/decisions", tags=["decisions"])
 @router.get("/categories", response_model=list[CategoryOut])
 def list_categories(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[CategoryOut]:
     """List all active decision categories."""
-    cats = db.scalars(select(DecisionCategory).where(DecisionCategory.deleted_at.is_(None)).order_by(DecisionCategory.name)).all()
+    cats = find_many_docs(
+        db, "decision_categories", DecisionCategory, not_deleted(), sort=[("name", ASCENDING)]
+    )
     return [CategoryOut.model_validate(c) for c in cats]
 
 
@@ -43,28 +48,31 @@ def list_categories(
 def create_category(
     data: CategoryCreate,
     current_user: User = Depends(require_role("administrator", "manager")),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> CategoryOut:
     """Create a new decision category."""
     slug = data.slug or data.name.lower().replace(" ", "-").replace("&", "and")
-    cat = DecisionCategory(
-        name=data.name.strip(),
-        slug=slug[:120],
-        description=data.description.strip() if data.description else None,
+    cat = insert_doc(
+        db,
+        "decision_categories",
+        DecisionCategory(
+            name=data.name.strip(),
+            slug=slug[:120],
+            description=data.description.strip() if data.description else None,
+        ),
     )
-    db.add(cat)
-    db.commit()
-    db.refresh(cat)
     return CategoryOut.model_validate(cat)
 
 
 @router.get("/tags", response_model=list[TagOut])
 def list_tags(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[TagOut]:
     """List all active decision tags."""
-    tags = db.scalars(select(DecisionTag).where(DecisionTag.deleted_at.is_(None)).order_by(DecisionTag.name)).all()
+    tags = find_many_docs(
+        db, "decision_tags", DecisionTag, not_deleted(), sort=[("name", ASCENDING)]
+    )
     return [TagOut.model_validate(t) for t in tags]
 
 
@@ -72,18 +80,15 @@ def list_tags(
 def create_tag(
     data: TagCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> TagOut:
     """Create a decision tag."""
-    slug = data.slug or data.name.lower().replace(" ", "-")
-    existing = db.scalar(select(DecisionTag).where(DecisionTag.slug == slug))
+    slug = (data.slug or data.name.lower().replace(" ", "-"))[:80]
+    existing = find_one_doc(db, "decision_tags", DecisionTag, {"slug": slug})
     if existing:
         return TagOut.model_validate(existing)
 
-    tag = DecisionTag(name=data.name.strip(), slug=slug[:80])
-    db.add(tag)
-    db.commit()
-    db.refresh(tag)
+    tag = insert_doc(db, "decision_tags", DecisionTag(name=data.name.strip(), slug=slug))
     return TagOut.model_validate(tag)
 
 
@@ -100,28 +105,38 @@ def list_decisions(
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[DecisionOut]:
     """List decisions with multi-faceted filtering, search, and pagination."""
-    query = select(Decision).where(Decision.deleted_at.is_(None))
+    query: dict[str, Any] = not_deleted()
 
     if category_id:
-        query = query.where(Decision.category_id == category_id)
+        query["category_id"] = category_id
     if status:
-        query = query.where(Decision.status == status)
+        query["status"] = status
     if team_id:
-        query = query.where(Decision.team_id == team_id)
+        query["team_id"] = team_id
     if owner_id:
-        query = query.where(Decision.owner_id == owner_id)
+        query["owner_id"] = owner_id
     if tag_id:
-        query = query.join(DecisionTagLink, DecisionTagLink.decision_id == Decision.id).where(
-            DecisionTagLink.tag_id == tag_id
-        )
+        links = find_many_docs(db, "decision_tag_links", DecisionTagLink, {"tag_id": tag_id})
+        dec_ids = [str(l.decision_id) for l in links]
+        if not dec_ids:
+            return []
+        query["_id"] = {"$in": dec_ids}
     if search:
-        s = f"%{search.strip()}%"
-        query = query.where(or_(Decision.title.ilike(s), Decision.problem_statement.ilike(s)))
+        pattern = ci_contains(search)
+        query["$or"] = [{"title": pattern}, {"problem_statement": pattern}]
 
-    decisions = db.scalars(query.order_by(Decision.created_at.desc()).offset(skip).limit(limit)).all()
+    decisions = find_many_docs(
+        db,
+        "decisions",
+        Decision,
+        query,
+        sort=[("created_at", DESCENDING)],
+        skip=skip,
+        limit=limit,
+    )
     return [build_decision_out(db, d) for d in decisions]
 
 
@@ -129,29 +144,27 @@ def list_decisions(
 def create_decision(
     data: DecisionCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DecisionDetailOut:
     """Create a new decision record in DRAFT status."""
-    decision = Decision(
-        owner_id=current_user.id,
-        category_id=data.category_id,
-        team_id=data.team_id,
-        title=data.title.strip(),
-        problem_statement=data.problem_statement.strip(),
-        status="draft",
-        implementation_status="not_started",
-        current_version_no=0,
+    decision = insert_doc(
+        db,
+        "decisions",
+        Decision(
+            owner_id=current_user.id,
+            category_id=data.category_id,
+            team_id=data.team_id,
+            title=data.title.strip(),
+            problem_statement=data.problem_statement.strip(),
+            status="draft",
+            implementation_status="not_started",
+            current_version_no=0,
+        ),
     )
-    db.add(decision)
-    db.flush()
 
-    # Associate tags
     for tag_id in data.tag_ids:
-        link = DecisionTagLink(decision_id=decision.id, tag_id=tag_id)
-        db.add(link)
-    db.flush()
+        insert_doc(db, "decision_tag_links", DecisionTagLink(decision_id=decision.id, tag_id=tag_id))
 
-    # Create initial version snapshot (v1)
     create_decision_snapshot(db, decision.id, current_user.id, reason="Initial creation")
     log_audit(
         db=db,
@@ -162,20 +175,19 @@ def create_decision(
         decision_id=decision.id,
         extra={"title": decision.title},
     )
-    db.commit()
-    db.refresh(decision)
 
-    return build_decision_detail_out(db, decision)
+    refreshed = find_one_doc(db, "decisions", Decision, {"_id": str(decision.id)}) or decision
+    return build_decision_detail_out(db, refreshed)
 
 
 @router.get("/{decision_id}", response_model=DecisionDetailOut)
 def get_decision_detail(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DecisionDetailOut:
     """Get complete case file for a single decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     return build_decision_detail_out(db, decision)
@@ -186,36 +198,38 @@ def update_decision(
     decision_id: UUID,
     data: DecisionUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DecisionDetailOut:
     """Update decision problem, category, or team (automatically creates a new version)."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     is_admin = user_role and user_role.code == "administrator"
     if decision.owner_id != current_user.id and not is_admin:
         raise ForbiddenError(message="You can only edit decisions you own.")
 
+    updates: dict[str, Any] = {}
     if data.title is not None:
         decision.title = data.title.strip()
+        updates["title"] = decision.title
     if data.problem_statement is not None:
         decision.problem_statement = data.problem_statement.strip()
+        updates["problem_statement"] = decision.problem_statement
     if data.category_id is not None:
         decision.category_id = data.category_id
+        updates["category_id"] = decision.category_id
     if data.team_id is not None:
         decision.team_id = data.team_id
+        updates["team_id"] = decision.team_id
+    if updates:
+        update_doc_fields(db, "decisions", decision.id, updates)
 
     if data.tag_ids is not None:
-        # Clear existing links and re-add
-        existing_links = db.scalars(select(DecisionTagLink).where(DecisionTagLink.decision_id == decision_id)).all()
-        for link in existing_links:
-            db.delete(link)
-        db.flush()
+        db["decision_tag_links"].delete_many({"decision_id": str(decision_id)})
         for tag_id in data.tag_ids:
-            db.add(DecisionTagLink(decision_id=decision.id, tag_id=tag_id))
-        db.flush()
+            insert_doc(db, "decision_tag_links", DecisionTagLink(decision_id=decision.id, tag_id=tag_id))
 
     create_decision_snapshot(db, decision.id, current_user.id, reason="Decision details updated")
     log_audit(
@@ -235,29 +249,28 @@ def update_decision(
         payload={"decision_id": str(decision.id)},
         exclude_user_id=current_user.id,
     )
-    db.commit()
-    db.refresh(decision)
 
-    return build_decision_detail_out(db, decision)
+    refreshed = find_one_doc(db, "decisions", Decision, {"_id": str(decision.id)}) or decision
+    return build_decision_detail_out(db, refreshed)
 
 
 @router.delete("/{decision_id}")
 def delete_decision(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Soft delete / archive a decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     is_admin = user_role and user_role.code == "administrator"
     if decision.owner_id != current_user.id and not is_admin:
         raise ForbiddenError(message="Only the decision owner or an administrator can archive a decision.")
 
-    decision.deleted_at = datetime.now(UTC)
+    update_doc_fields(db, "decisions", decision.id, {"deleted_at": datetime.now(UTC)})
     log_audit(
         db=db,
         action="decision_archive",
@@ -266,7 +279,6 @@ def delete_decision(
         actor_id=current_user.id,
         decision_id=decision.id,
     )
-    db.commit()
     return {"status": "ok", "message": "Decision archived successfully."}
 
 
@@ -275,17 +287,25 @@ def record_decision_outcome(
     decision_id: UUID,
     data: DecisionOutcomeUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DecisionDetailOut:
     """Record retrospective outcome and update implementation status."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
-    decision.outcome_summary = data.outcome_summary.strip()
-    decision.implementation_status = data.implementation_status
-    decision.outcome_recorded_at = datetime.now(UTC)
-    decision.outcome_recorded_by_id = current_user.id
+    now = datetime.now(UTC)
+    update_doc_fields(
+        db,
+        "decisions",
+        decision.id,
+        {
+            "outcome_summary": data.outcome_summary.strip(),
+            "implementation_status": data.implementation_status,
+            "outcome_recorded_at": now,
+            "outcome_recorded_by_id": current_user.id,
+        },
+    )
 
     create_decision_snapshot(db, decision.id, current_user.id, reason="Outcome rationale recorded")
     log_audit(
@@ -306,11 +326,9 @@ def record_decision_outcome(
         payload={"decision_id": str(decision.id)},
         exclude_user_id=current_user.id,
     )
-    db.commit()
-    db.refresh(decision)
 
-
-    return build_decision_detail_out(db, decision)
+    refreshed = find_one_doc(db, "decisions", Decision, {"_id": str(decision.id)}) or decision
+    return build_decision_detail_out(db, refreshed)
 
 
 # ---------------- VERSION HISTORY & DIFF ----------------
@@ -319,17 +337,19 @@ def record_decision_outcome(
 def get_decision_versions(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[DecisionVersionOut]:
     """Retrieve all historical snapshots for a decision."""
-    versions = db.scalars(
-        select(DecisionVersion)
-        .where(DecisionVersion.decision_id == decision_id)
-        .order_by(DecisionVersion.version_no.desc())
-    ).all()
+    versions = find_many_docs(
+        db,
+        "decision_versions",
+        DecisionVersion,
+        {"decision_id": decision_id},
+        sort=[("version_no", DESCENDING)],
+    )
     results = []
     for v in versions:
-        creator = db.scalar(select(User).where(User.id == v.created_by_id))
+        creator = find_one_doc(db, "users", User, {"_id": str(v.created_by_id)})
         creator_name = creator.email if creator else "System"
         results.append(
             DecisionVersionOut(
@@ -352,7 +372,7 @@ def compare_versions(
     v1: int = Query(ge=1),
     v2: int = Query(ge=1),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DecisionVersionDiffOut:
     """Compare two version snapshots and generate a structured field diff."""
     try:

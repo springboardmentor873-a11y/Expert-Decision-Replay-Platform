@@ -1,16 +1,17 @@
-from datetime import datetime, UTC
-from uuid import UUID
+from datetime import UTC, datetime
 from typing import Any
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+from uuid import UUID
 
+from pymongo.database import Database
+
+from app.db.base import ci_exact, find_many_docs, find_one_doc, insert_doc, not_deleted
 from app.models.collaboration import Notification
 from app.models.decision import Decision, Stakeholder
 from app.models.identity import Role, TeamMember, User
 
 
 def create_notification(
-    db: Session,
+    db: Database,
     user_id: UUID,
     type: str,
     title: str,
@@ -28,14 +29,11 @@ def create_notification(
         payload=payload or {},
         created_at=datetime.now(UTC),
     )
-    db.add(notif)
-    db.flush()
-    return notif
-
+    return insert_doc(db, "notifications", notif)
 
 
 def notify_users_with_role(
-    db: Session,
+    db: Database,
     role_codes: list[str],
     type: str,
     title: str,
@@ -45,20 +43,17 @@ def notify_users_with_role(
     exclude_user_id: UUID | None = None,
 ) -> list[Notification]:
     """Send notification to all active users having any of the specified roles."""
-    query = (
-        select(User)
-        .join(Role, User.role_id == Role.id)
-        .where(
-            Role.code.in_(role_codes),
-            User.is_active == True,
-            User.deleted_at.is_(None),
-        )
-    )
-    if exclude_user_id:
-        query = query.where(User.id != exclude_user_id)
+    roles = find_many_docs(db, "roles", Role, {"code": {"$in": role_codes}})
+    role_ids = [str(r.id) for r in roles]
+    if not role_ids:
+        return []
 
-    users = db.scalars(query).all()
-    created = []
+    query: dict[str, Any] = not_deleted({"role_id": {"$in": role_ids}, "is_active": True})
+    if exclude_user_id:
+        query["_id"] = {"$ne": str(exclude_user_id)}
+
+    users = find_many_docs(db, "users", User, query)
+    created: list[Notification] = []
     for u in users:
         n = create_notification(
             db=db,
@@ -74,7 +69,7 @@ def notify_users_with_role(
 
 
 def notify_decision_stakeholders(
-    db: Session,
+    db: Database,
     decision_id: UUID,
     type: str,
     title: str,
@@ -82,58 +77,51 @@ def notify_decision_stakeholders(
     payload: dict[str, Any] | None = None,
     exclude_user_id: UUID | None = None,
 ) -> list[Notification]:
-    """
-    Notify all relevant personnel regarding a decision change, score update, or file upload:
-    1. Decision Owner / Author
-    2. Assigned Stakeholders
-    3. Team members (if assigned to a team)
-    4. System Administrators, Managers, Reviewers
-    Excluding the actor performing the action.
-    """
+    """Notify owner, stakeholders, team members, and governance members on decision updates."""
     recipient_ids: set[UUID] = set()
 
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if decision and decision.owner_id:
         recipient_ids.add(decision.owner_id)
 
-    # Add assigned stakeholders
-    stakeholders = db.scalars(
-        select(Stakeholder).where(Stakeholder.decision_id == decision_id, Stakeholder.deleted_at.is_(None))
-    ).all()
+    stakeholders = find_many_docs(
+        db, "stakeholders", Stakeholder, not_deleted({"decision_id": decision_id})
+    )
     for s in stakeholders:
         if s.user_id:
             recipient_ids.add(s.user_id)
-        elif s.email:
-            u = db.scalar(select(User).where(User.email.ilike(s.email.strip()), User.deleted_at.is_(None)))
-            if u:
-                recipient_ids.add(u.id)
+        else:
+            s_email = getattr(s, "email", None)
+            if s_email:
+                u = find_one_doc(db, "users", User, not_deleted({"email": ci_exact(s_email)}))
+                if u:
+                    recipient_ids.add(u.id)
 
-    # Add team members if decision belongs to a team
     if decision and decision.team_id:
-        team_members = db.scalars(
-            select(TeamMember.user_id).where(TeamMember.team_id == decision.team_id)
-        ).all()
-        for t_uid in team_members:
-            recipient_ids.add(t_uid)
-
-    # Add governance members (Admins, Managers, Reviewers)
-    gov_users = db.scalars(
-        select(User.id)
-        .join(Role, User.role_id == Role.id)
-        .where(
-            Role.code.in_(["administrator", "manager", "reviewer"]),
-            User.is_active == True,
-            User.deleted_at.is_(None),
+        team_members = find_many_docs(
+            db, "team_members", TeamMember, {"team_id": decision.team_id}
         )
-    ).all()
-    for g_uid in gov_users:
-        recipient_ids.add(g_uid)
+        for tm in team_members:
+            recipient_ids.add(tm.user_id)
 
-    # Exclude the actor
+    gov_roles = find_many_docs(
+        db, "roles", Role, {"code": {"$in": ["administrator", "manager", "reviewer"]}}
+    )
+    gov_role_ids = [str(r.id) for r in gov_roles]
+    if gov_role_ids:
+        gov_users = find_many_docs(
+            db,
+            "users",
+            User,
+            not_deleted({"role_id": {"$in": gov_role_ids}, "is_active": True}),
+        )
+        for g_u in gov_users:
+            recipient_ids.add(g_u.id)
+
     if exclude_user_id:
         recipient_ids.discard(exclude_user_id)
 
-    created = []
+    created: list[Notification] = []
     for uid in recipient_ids:
         n = create_notification(
             db=db,
@@ -146,4 +134,3 @@ def notify_decision_stakeholders(
         )
         created.append(n)
     return created
-

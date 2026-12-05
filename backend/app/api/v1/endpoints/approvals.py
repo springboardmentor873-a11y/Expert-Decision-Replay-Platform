@@ -1,11 +1,12 @@
-from datetime import datetime, UTC
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
-from app.api.deps import get_current_user, get_db, require_role
+from fastapi import APIRouter, Depends
+from pymongo import ASCENDING, DESCENDING
+from pymongo.database import Database
+
+from app.api.deps import get_current_user, get_db
 from app.core.exceptions import NotFoundError
+from app.db.base import find_many_docs, find_one_doc, not_deleted
 from app.models.collaboration import Approval, ApprovalStep, ApprovalWorkflow
 from app.models.decision import Decision
 from app.models.identity import Role, User, UserProfile
@@ -32,19 +33,23 @@ router = APIRouter(tags=["approvals & workflows"])
 @router.get("/approvals/workflows", response_model=list[ApprovalWorkflowOut])
 def list_workflows(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[ApprovalWorkflowOut]:
     """List available approval workflows with steps."""
     ensure_default_workflow_exists(db)
-    wfs = db.scalars(select(ApprovalWorkflow).where(ApprovalWorkflow.deleted_at.is_(None))).all()
+    wfs = find_many_docs(db, "approval_workflows", ApprovalWorkflow, not_deleted())
     results = []
     for wf in wfs:
-        steps = db.scalars(
-            select(ApprovalStep).where(ApprovalStep.workflow_id == wf.id).order_by(ApprovalStep.step_order)
-        ).all()
+        steps = find_many_docs(
+            db,
+            "approval_steps",
+            ApprovalStep,
+            {"workflow_id": wf.id},
+            sort=[("step_order", ASCENDING)],
+        )
         s_outs = []
         for s in steps:
-            r = db.scalar(select(Role).where(Role.id == s.required_role_id))
+            r = find_one_doc(db, "roles", Role, {"_id": str(s.required_role_id)})
             s_outs.append(
                 ApprovalStepOut(
                     id=s.id,
@@ -71,11 +76,10 @@ def list_workflows(
 def submit_for_review(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> ApprovalHistoryOut:
     """Submit a draft decision for peer review."""
-    decision = submit_decision_for_review(db, decision_id, current_user)
-    db.commit()
+    submit_decision_for_review(db, decision_id, current_user)
     return get_decision_approval_history(decision_id, current_user, db)
 
 
@@ -84,11 +88,10 @@ def approve_step(
     decision_id: UUID,
     data: ApprovalActionRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> ApprovalHistoryOut:
     """Approve current pending workflow step."""
-    decision = approve_decision_step(db, decision_id, current_user, comment=data.comment)
-    db.commit()
+    approve_decision_step(db, decision_id, current_user, comment=data.comment)
     return get_decision_approval_history(decision_id, current_user, db)
 
 
@@ -97,11 +100,10 @@ def reject_step(
     decision_id: UUID,
     data: ApprovalActionRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> ApprovalHistoryOut:
     """Reject a decision in the approval workflow."""
-    decision = reject_decision(db, decision_id, current_user, comment=data.comment)
-    db.commit()
+    reject_decision(db, decision_id, current_user, comment=data.comment)
     return get_decision_approval_history(decision_id, current_user, db)
 
 
@@ -110,11 +112,10 @@ def request_changes_step(
     decision_id: UUID,
     data: ApprovalActionRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> ApprovalHistoryOut:
     """Request changes on a decision in the approval workflow."""
-    decision = request_decision_changes(db, decision_id, current_user, comment=data.comment)
-    db.commit()
+    request_decision_changes(db, decision_id, current_user, comment=data.comment)
     return get_decision_approval_history(decision_id, current_user, db)
 
 
@@ -122,22 +123,26 @@ def request_changes_step(
 def get_decision_approval_history(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> ApprovalHistoryOut:
     """Get the full approval timeline and signatures for a decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
-    approvals = db.scalars(
-        select(Approval).where(Approval.decision_id == decision_id).order_by(Approval.step_order)
-    ).all()
+    approvals = find_many_docs(
+        db,
+        "approvals",
+        Approval,
+        {"decision_id": decision_id},
+        sort=[("step_order", ASCENDING)],
+    )
 
     steps_out = []
     for ap in approvals:
-        role = db.scalar(select(Role).where(Role.id == ap.required_role_id))
-        actor = db.scalar(select(User).where(User.id == ap.actor_id)) if ap.actor_id else None
-        actor_prof = db.scalar(select(UserProfile).where(UserProfile.user_id == ap.actor_id)) if ap.actor_id else None
+        role = find_one_doc(db, "roles", Role, {"_id": str(ap.required_role_id)})
+        actor = find_one_doc(db, "users", User, {"_id": str(ap.actor_id)}) if ap.actor_id else None
+        actor_prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": ap.actor_id}) if ap.actor_id else None
         actor_name = actor_prof.full_name if actor_prof else (actor.email if actor else None)
 
         steps_out.append(
@@ -170,30 +175,26 @@ def get_decision_approval_history(
 @router.get("/approvals/pending", response_model=list[DecisionOut])
 def get_pending_approvals(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[DecisionOut]:
     """Get decisions pending approval for the current user's role."""
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     role_code = user_role.code if user_role else "employee"
 
-    if role_code == "administrator":
-        query = (
-            select(Decision)
-            .join(Approval, Approval.decision_id == Decision.id)
-            .where(Approval.status == "pending", Decision.deleted_at.is_(None))
-            .distinct()
-        )
-    else:
-        query = (
-            select(Decision)
-            .join(Approval, Approval.decision_id == Decision.id)
-            .where(
-                Approval.required_role_id == current_user.role_id,
-                Approval.status == "pending",
-                Decision.deleted_at.is_(None),
-            )
-            .distinct()
-        )
+    appr_query = {"status": "pending"}
+    if role_code != "administrator":
+        appr_query["required_role_id"] = str(current_user.role_id)
 
-    decisions = db.scalars(query.order_by(Decision.created_at.desc())).all()
+    pending_apprs = find_many_docs(db, "approvals", Approval, appr_query)
+    dec_ids = list({str(ap.decision_id) for ap in pending_apprs})
+    if not dec_ids:
+        return []
+
+    decisions = find_many_docs(
+        db,
+        "decisions",
+        Decision,
+        not_deleted({"_id": {"$in": dec_ids}}),
+        sort=[("created_at", DESCENDING)],
+    )
     return [build_decision_out(db, d) for d in decisions]

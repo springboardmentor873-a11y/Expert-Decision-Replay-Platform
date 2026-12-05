@@ -1,6 +1,7 @@
 import os
 from functools import lru_cache
 from pathlib import Path
+from urllib.parse import urlparse
 
 from pydantic import Field, computed_field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -29,7 +30,9 @@ class Settings(BaseSettings):
     access_token_expire_minutes: int = 30
     refresh_token_expire_days: int = 7
 
-    database_url: str = "sqlite:///./edrp.db"
+    mongodb_uri: str = "mongodb://localhost:27017"
+    mongodb_db_name: str = "edrp"
+
     cors_origins: str = "http://localhost:5173,http://localhost:3000"
     cors_origin_regex: str | None = None
 
@@ -43,18 +46,24 @@ class Settings(BaseSettings):
             return v
         return os.getenv("VERCEL_ENV", "development")
 
-    @field_validator("database_url", mode="before")
+    @field_validator("mongodb_uri", mode="before")
     @classmethod
-    def normalize_database_url(cls, v: str | None) -> str:
-        if not v:
-            return "sqlite:///./edrp.db"
-        url = v.strip()
-        # Convert postgres:// or bare postgresql:// to postgresql+psycopg:// for SQLAlchemy 2.0 + psycopg 3
-        if url.startswith("postgres://"):
-            url = url.replace("postgres://", "postgresql+psycopg://", 1)
-        elif url.startswith("postgresql://") and not url.startswith("postgresql+"):
-            url = url.replace("postgresql://", "postgresql+psycopg://", 1)
-        return url
+    def resolve_mongodb_uri(cls, v: str | None) -> str:
+        if v and v.strip():
+            return v.strip()
+        fallback = os.getenv("DATABASE_URL", "").strip()
+        if fallback.startswith(("mongodb://", "mongodb+srv://")):
+            return fallback
+        return "mongodb://localhost:27017"
+
+    @computed_field
+    @property
+    def resolved_mongodb_db_name(self) -> str:
+        parsed = urlparse(self.mongodb_uri)
+        path_db = parsed.path.lstrip("/").strip()
+        if path_db:
+            return path_db
+        return self.mongodb_db_name
 
     @computed_field
     @property

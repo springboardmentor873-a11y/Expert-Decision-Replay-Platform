@@ -1,11 +1,13 @@
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+
+from fastapi import APIRouter, Depends, status
+from pymongo import ASCENDING
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db
-from app.core.exceptions import NotFoundError, ForbiddenError
+from app.core.exceptions import ForbiddenError, NotFoundError
+from app.db.base import find_many_docs, find_one_doc, insert_doc, not_deleted, update_doc_fields
 from app.models.decision import (
     Alternative,
     AlternativeEvaluation,
@@ -31,7 +33,6 @@ from app.schemas.alternative import (
     RiskUpdate,
     StakeholderCreate,
     StakeholderOut,
-    StakeholderUpdate,
 )
 from app.schemas.decision import DecisionSelectAlternative
 from app.services.audit_service import log_audit
@@ -43,13 +44,13 @@ router = APIRouter(tags=["alternatives & criteria"])
 
 
 def check_decision_matrix_permission(
-    db: Session,
+    db: Database,
     decision: Decision,
     current_user: User,
     action_description: str = "modify decision criteria or evaluations",
 ) -> None:
     """Validate user permissions to alter criteria, alternatives, or evaluations based on lifecycle state and role."""
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     role_code = user_role.code if user_role else "employee"
     is_admin = role_code == "administrator"
     is_manager = role_code == "manager"
@@ -95,22 +96,24 @@ def add_alternative(
     decision_id: UUID,
     data: AlternativeCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AlternativeOut:
     """Add a proposed alternative to a decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "add alternative options")
 
-    alt = Alternative(
-        decision_id=decision_id,
-        title=data.title.strip(),
-        description=data.description.strip() if data.description else None,
-        sort_order=data.sort_order,
+    alt = insert_doc(
+        db,
+        "alternatives",
+        Alternative(
+            decision_id=decision_id,
+            title=data.title.strip(),
+            description=data.description.strip() if data.description else None,
+            sort_order=data.sort_order,
+        ),
     )
-    db.add(alt)
-    db.flush()
 
     create_decision_snapshot(db, decision_id, current_user.id, reason=f"Alternative '{alt.title}' added")
     log_audit(
@@ -130,13 +133,10 @@ def add_alternative(
         payload={"decision_id": str(decision_id), "alternative_id": str(alt.id)},
         exclude_user_id=current_user.id,
     )
-    db.commit()
-    db.refresh(alt)
 
     ao = AlternativeOut.model_validate(alt)
     ao.total_score = None
     return ao
-
 
 
 @router.put("/alternatives/{alt_id}", response_model=AlternativeOut)
@@ -144,25 +144,32 @@ def update_alternative(
     alt_id: UUID,
     data: AlternativeUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AlternativeOut:
     """Update an alternative."""
-    alt = db.scalar(select(Alternative).where(Alternative.id == alt_id, Alternative.deleted_at.is_(None)))
+    alt = find_one_doc(db, "alternatives", Alternative, not_deleted({"_id": str(alt_id)}))
     if not alt:
         raise NotFoundError(message="Alternative not found.")
-    decision = db.scalar(select(Decision).where(Decision.id == alt.decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(alt.decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "update alternative options")
 
+    updates = {}
     if data.title is not None:
         alt.title = data.title.strip()
+        updates["title"] = alt.title
     if data.description is not None:
         alt.description = data.description.strip()
+        updates["description"] = alt.description
     if data.sort_order is not None:
         alt.sort_order = data.sort_order
+        updates["sort_order"] = alt.sort_order
     if data.is_selected is not None:
         alt.is_selected = data.is_selected
+        updates["is_selected"] = alt.is_selected
+    if updates:
+        update_doc_fields(db, "alternatives", alt.id, updates)
 
     create_decision_snapshot(db, alt.decision_id, current_user.id, reason=f"Alternative '{alt.title}' updated")
     log_audit(
@@ -173,11 +180,10 @@ def update_alternative(
         actor_id=current_user.id,
         decision_id=alt.decision_id,
     )
-    db.commit()
-    db.refresh(alt)
 
+    refreshed = find_one_doc(db, "alternatives", Alternative, {"_id": str(alt.id)}) or alt
     scores = calculate_alternative_scores(db, alt.decision_id)
-    ao = AlternativeOut.model_validate(alt)
+    ao = AlternativeOut.model_validate(refreshed)
     ao.total_score = scores.get(alt.id)
     return ao
 
@@ -186,18 +192,18 @@ def update_alternative(
 def delete_alternative(
     alt_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Soft delete an alternative."""
-    alt = db.scalar(select(Alternative).where(Alternative.id == alt_id, Alternative.deleted_at.is_(None)))
+    alt = find_one_doc(db, "alternatives", Alternative, not_deleted({"_id": str(alt_id)}))
     if not alt:
         raise NotFoundError(message="Alternative not found.")
-    decision = db.scalar(select(Decision).where(Decision.id == alt.decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(alt.decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "delete alternative options")
 
-    alt.deleted_at = datetime.now(UTC)
+    update_doc_fields(db, "alternatives", alt.id, {"deleted_at": datetime.now(UTC)})
     create_decision_snapshot(db, alt.decision_id, current_user.id, reason=f"Alternative '{alt.title}' deleted")
     log_audit(
         db=db,
@@ -207,7 +213,6 @@ def delete_alternative(
         actor_id=current_user.id,
         decision_id=alt.decision_id,
     )
-    db.commit()
     return {"status": "ok", "message": "Alternative deleted."}
 
 
@@ -216,26 +221,29 @@ def select_decision_alternative(
     decision_id: UUID,
     data: DecisionSelectAlternative,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AlternativeOut:
     """Set the chosen alternative for the decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "select designated alternative")
 
-    target_alt = db.scalar(
-        select(Alternative).where(Alternative.id == data.alternative_id, Alternative.decision_id == decision_id)
+    target_alt = find_one_doc(
+        db,
+        "alternatives",
+        Alternative,
+        {"_id": str(data.alternative_id), "decision_id": decision_id},
     )
     if not target_alt:
         raise NotFoundError(message="Selected alternative not found.")
 
-    # Unmark others
-    all_alts = db.scalars(select(Alternative).where(Alternative.decision_id == decision_id)).all()
-    for a in all_alts:
-        a.is_selected = (a.id == data.alternative_id)
-
-    decision.selected_alternative_id = data.alternative_id
+    db["alternatives"].update_many(
+        {"decision_id": str(decision_id)},
+        {"$set": {"is_selected": False, "updated_at": datetime.now(UTC)}},
+    )
+    update_doc_fields(db, "alternatives", target_alt.id, {"is_selected": True})
+    update_doc_fields(db, "decisions", decision_id, {"selected_alternative_id": data.alternative_id})
 
     create_decision_snapshot(db, decision_id, current_user.id, reason=f"Alternative '{target_alt.title}' selected")
     log_audit(
@@ -256,12 +264,10 @@ def select_decision_alternative(
         payload={"decision_id": str(decision_id), "alternative_id": str(target_alt.id)},
         exclude_user_id=current_user.id,
     )
-    db.commit()
-    db.refresh(target_alt)
 
-
+    refreshed = find_one_doc(db, "alternatives", Alternative, {"_id": str(target_alt.id)}) or target_alt
     scores = calculate_alternative_scores(db, decision_id)
-    ao = AlternativeOut.model_validate(target_alt)
+    ao = AlternativeOut.model_validate(refreshed)
     ao.total_score = scores.get(target_alt.id)
     return ao
 
@@ -273,23 +279,25 @@ def add_criterion(
     decision_id: UUID,
     data: CriterionCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> CriterionOut:
     """Add an evaluation criterion."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "add evaluation criteria")
 
-    crit = EvaluationCriterion(
-        decision_id=decision_id,
-        name=data.name.strip(),
-        description=data.description.strip() if data.description else None,
-        weight=data.weight,
-        sort_order=data.sort_order,
+    crit = insert_doc(
+        db,
+        "evaluation_criteria",
+        EvaluationCriterion(
+            decision_id=decision_id,
+            name=data.name.strip(),
+            description=data.description.strip() if data.description else None,
+            weight=data.weight,
+            sort_order=data.sort_order,
+        ),
     )
-    db.add(crit)
-    db.flush()
 
     create_decision_snapshot(db, decision_id, current_user.id, reason=f"Criterion '{crit.name}' added")
     log_audit(
@@ -300,8 +308,6 @@ def add_criterion(
         actor_id=current_user.id,
         decision_id=decision_id,
     )
-    db.commit()
-    db.refresh(crit)
     return CriterionOut.model_validate(crit)
 
 
@@ -310,25 +316,32 @@ def update_criterion(
     crit_id: UUID,
     data: CriterionUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> CriterionOut:
     """Update criterion name, weight, or sort order."""
-    crit = db.scalar(select(EvaluationCriterion).where(EvaluationCriterion.id == crit_id, EvaluationCriterion.deleted_at.is_(None)))
+    crit = find_one_doc(db, "evaluation_criteria", EvaluationCriterion, not_deleted({"_id": str(crit_id)}))
     if not crit:
         raise NotFoundError(message="Criterion not found.")
-    decision = db.scalar(select(Decision).where(Decision.id == crit.decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(crit.decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "update evaluation criteria")
 
+    updates = {}
     if data.name is not None:
         crit.name = data.name.strip()
+        updates["name"] = crit.name
     if data.description is not None:
         crit.description = data.description.strip()
+        updates["description"] = crit.description
     if data.weight is not None:
         crit.weight = data.weight
+        updates["weight"] = crit.weight
     if data.sort_order is not None:
         crit.sort_order = data.sort_order
+        updates["sort_order"] = crit.sort_order
+    if updates:
+        update_doc_fields(db, "evaluation_criteria", crit.id, updates)
 
     create_decision_snapshot(db, crit.decision_id, current_user.id, reason=f"Criterion '{crit.name}' updated")
     log_audit(
@@ -339,27 +352,26 @@ def update_criterion(
         actor_id=current_user.id,
         decision_id=crit.decision_id,
     )
-    db.commit()
-    db.refresh(crit)
-    return CriterionOut.model_validate(crit)
+    refreshed = find_one_doc(db, "evaluation_criteria", EvaluationCriterion, {"_id": str(crit.id)}) or crit
+    return CriterionOut.model_validate(refreshed)
 
 
 @router.delete("/criteria/{crit_id}")
 def delete_criterion(
     crit_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Soft delete an evaluation criterion."""
-    crit = db.scalar(select(EvaluationCriterion).where(EvaluationCriterion.id == crit_id, EvaluationCriterion.deleted_at.is_(None)))
+    crit = find_one_doc(db, "evaluation_criteria", EvaluationCriterion, not_deleted({"_id": str(crit_id)}))
     if not crit:
         raise NotFoundError(message="Criterion not found.")
-    decision = db.scalar(select(Decision).where(Decision.id == crit.decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(crit.decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "delete evaluation criteria")
 
-    crit.deleted_at = datetime.now(UTC)
+    update_doc_fields(db, "evaluation_criteria", crit.id, {"deleted_at": datetime.now(UTC)})
     create_decision_snapshot(db, crit.decision_id, current_user.id, reason=f"Criterion '{crit.name}' deleted")
     log_audit(
         db=db,
@@ -369,7 +381,6 @@ def delete_criterion(
         actor_id=current_user.id,
         decision_id=crit.decision_id,
     )
-    db.commit()
     return {"status": "ok", "message": "Criterion deleted."}
 
 
@@ -380,38 +391,50 @@ def record_evaluation(
     decision_id: UUID,
     data: EvaluationCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AlternativeEvaluationOut:
     """Record or update a score for an alternative under a criterion."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "record evaluation score")
 
-    eval_record = db.scalar(
-        select(AlternativeEvaluation).where(
-            AlternativeEvaluation.decision_id == decision_id,
-            AlternativeEvaluation.alternative_id == data.alternative_id,
-            AlternativeEvaluation.criterion_id == data.criterion_id,
-        )
+    eval_record = find_one_doc(
+        db,
+        "alternative_evaluations",
+        AlternativeEvaluation,
+        {
+            "decision_id": decision_id,
+            "alternative_id": data.alternative_id,
+            "criterion_id": data.criterion_id,
+        },
     )
     if not eval_record:
-        eval_record = AlternativeEvaluation(
-            decision_id=decision_id,
-            alternative_id=data.alternative_id,
-            criterion_id=data.criterion_id,
-            score=data.score,
-            notes=data.notes,
-            evaluated_by_id=current_user.id,
+        eval_record = insert_doc(
+            db,
+            "alternative_evaluations",
+            AlternativeEvaluation(
+                decision_id=decision_id,
+                alternative_id=data.alternative_id,
+                criterion_id=data.criterion_id,
+                score=data.score,
+                notes=data.notes,
+                evaluated_by_id=current_user.id,
+            ),
         )
-        db.add(eval_record)
     else:
-        eval_record.score = data.score
-        eval_record.notes = data.notes
-        eval_record.evaluated_by_id = current_user.id
+        update_doc_fields(
+            db,
+            "alternative_evaluations",
+            eval_record.id,
+            {
+                "score": data.score,
+                "notes": data.notes,
+                "evaluated_by_id": current_user.id,
+            },
+        )
+        eval_record = find_one_doc(db, "alternative_evaluations", AlternativeEvaluation, {"_id": str(eval_record.id)}) or eval_record
 
-    db.commit()
-    db.refresh(eval_record)
     return AlternativeEvaluationOut.model_validate(eval_record)
 
 
@@ -420,38 +443,51 @@ def batch_record_evaluations(
     decision_id: UUID,
     data: EvaluationBatchUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[AlternativeEvaluationOut]:
     """Batch update alternative evaluation matrix scores."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "save evaluation matrix scores")
 
     results = []
     for item in data.evaluations:
-        eval_record = db.scalar(
-            select(AlternativeEvaluation).where(
-                AlternativeEvaluation.decision_id == decision_id,
-                AlternativeEvaluation.alternative_id == item.alternative_id,
-                AlternativeEvaluation.criterion_id == item.criterion_id,
-            )
+        eval_record = find_one_doc(
+            db,
+            "alternative_evaluations",
+            AlternativeEvaluation,
+            {
+                "decision_id": decision_id,
+                "alternative_id": item.alternative_id,
+                "criterion_id": item.criterion_id,
+            },
         )
         if not eval_record:
-            eval_record = AlternativeEvaluation(
-                decision_id=decision_id,
-                alternative_id=item.alternative_id,
-                criterion_id=item.criterion_id,
-                score=item.score,
-                notes=item.notes,
-                evaluated_by_id=current_user.id,
+            eval_record = insert_doc(
+                db,
+                "alternative_evaluations",
+                AlternativeEvaluation(
+                    decision_id=decision_id,
+                    alternative_id=item.alternative_id,
+                    criterion_id=item.criterion_id,
+                    score=item.score,
+                    notes=item.notes,
+                    evaluated_by_id=current_user.id,
+                ),
             )
-            db.add(eval_record)
         else:
-            eval_record.score = item.score
-            eval_record.notes = item.notes
-            eval_record.evaluated_by_id = current_user.id
-        db.flush()
+            update_doc_fields(
+                db,
+                "alternative_evaluations",
+                eval_record.id,
+                {
+                    "score": item.score,
+                    "notes": item.notes,
+                    "evaluated_by_id": current_user.id,
+                },
+            )
+            eval_record = find_one_doc(db, "alternative_evaluations", AlternativeEvaluation, {"_id": str(eval_record.id)}) or eval_record
         results.append(AlternativeEvaluationOut.model_validate(eval_record))
 
     create_decision_snapshot(db, decision_id, current_user.id, reason="Evaluation scores updated")
@@ -473,50 +509,51 @@ def batch_record_evaluations(
         payload={"decision_id": str(decision_id)},
         exclude_user_id=current_user.id,
     )
-    db.commit()
     return results
-
-
 
 
 @router.get("/decisions/{decision_id}/evaluation-matrix", response_model=EvaluationMatrixOut)
 def get_evaluation_matrix(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> EvaluationMatrixOut:
-    """Get the full comparative evaluation matrix (criteria, alternatives with total scores, and cell scores with evaluator info)."""
+    """Get the full comparative evaluation matrix."""
     scores = calculate_alternative_scores(db, decision_id)
 
-    alts = db.scalars(
-        select(Alternative)
-        .where(Alternative.decision_id == decision_id, Alternative.deleted_at.is_(None))
-        .order_by(Alternative.sort_order)
-    ).all()
+    alts = find_many_docs(
+        db,
+        "alternatives",
+        Alternative,
+        not_deleted({"decision_id": decision_id}),
+        sort=[("sort_order", ASCENDING)],
+    )
     alt_outs = []
     for a in alts:
         ao = AlternativeOut.model_validate(a)
         ao.total_score = scores.get(a.id)
         alt_outs.append(ao)
 
-    crits = db.scalars(
-        select(EvaluationCriterion)
-        .where(EvaluationCriterion.decision_id == decision_id, EvaluationCriterion.deleted_at.is_(None))
-        .order_by(EvaluationCriterion.sort_order)
-    ).all()
+    crits = find_many_docs(
+        db,
+        "evaluation_criteria",
+        EvaluationCriterion,
+        not_deleted({"decision_id": decision_id}),
+        sort=[("sort_order", ASCENDING)],
+    )
     crit_outs = [CriterionOut.model_validate(c) for c in crits]
 
-    evals = db.scalars(
-        select(AlternativeEvaluation).where(AlternativeEvaluation.decision_id == decision_id)
-    ).all()
+    evals = find_many_docs(
+        db, "alternative_evaluations", AlternativeEvaluation, {"decision_id": decision_id}
+    )
     eval_outs = []
     for e in evals:
         eo = AlternativeEvaluationOut.model_validate(e)
         if e.evaluated_by_id:
-            eval_user = db.scalar(select(User).where(User.id == e.evaluated_by_id))
+            eval_user = find_one_doc(db, "users", User, {"_id": str(e.evaluated_by_id)})
             if eval_user:
-                profile = db.scalar(select(UserProfile).where(UserProfile.user_id == eval_user.id))
-                role = db.scalar(select(Role).where(Role.id == eval_user.role_id))
+                profile = find_one_doc(db, "user_profiles", UserProfile, {"user_id": eval_user.id})
+                role = find_one_doc(db, "roles", Role, {"_id": str(eval_user.role_id)})
                 eo.evaluated_by_name = profile.full_name if profile and profile.full_name else eval_user.email
                 eo.evaluated_by_role = role.name if role else None
         eval_outs.append(eo)
@@ -531,24 +568,26 @@ def add_risk(
     decision_id: UUID,
     data: RiskCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> RiskOut:
     """Add a risk and mitigation strategy to a decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "add risk assessments")
 
-    risk = Risk(
-        decision_id=decision_id,
-        title=data.title.strip(),
-        description=data.description.strip() if data.description else None,
-        severity=data.severity,
-        likelihood=data.likelihood,
-        mitigation=data.mitigation.strip() if data.mitigation else None,
+    risk = insert_doc(
+        db,
+        "risks",
+        Risk(
+            decision_id=decision_id,
+            title=data.title.strip(),
+            description=data.description.strip() if data.description else None,
+            severity=data.severity,
+            likelihood=data.likelihood,
+            mitigation=data.mitigation.strip() if data.mitigation else None,
+        ),
     )
-    db.add(risk)
-    db.flush()
 
     create_decision_snapshot(db, decision_id, current_user.id, reason=f"Risk '{risk.title}' added")
     log_audit(
@@ -559,8 +598,6 @@ def add_risk(
         actor_id=current_user.id,
         decision_id=decision_id,
     )
-    db.commit()
-    db.refresh(risk)
     return RiskOut.model_validate(risk)
 
 
@@ -569,27 +606,35 @@ def update_risk(
     risk_id: UUID,
     data: RiskUpdate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> RiskOut:
     """Update risk details."""
-    risk = db.scalar(select(Risk).where(Risk.id == risk_id, Risk.deleted_at.is_(None)))
+    risk = find_one_doc(db, "risks", Risk, not_deleted({"_id": str(risk_id)}))
     if not risk:
         raise NotFoundError(message="Risk not found.")
-    decision = db.scalar(select(Decision).where(Decision.id == risk.decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(risk.decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "update risk assessments")
 
+    updates = {}
     if data.title is not None:
         risk.title = data.title.strip()
+        updates["title"] = risk.title
     if data.description is not None:
         risk.description = data.description.strip()
+        updates["description"] = risk.description
     if data.severity is not None:
         risk.severity = data.severity
+        updates["severity"] = risk.severity
     if data.likelihood is not None:
         risk.likelihood = data.likelihood
+        updates["likelihood"] = risk.likelihood
     if data.mitigation is not None:
         risk.mitigation = data.mitigation.strip()
+        updates["mitigation"] = risk.mitigation
+    if updates:
+        update_doc_fields(db, "risks", risk.id, updates)
 
     create_decision_snapshot(db, risk.decision_id, current_user.id, reason=f"Risk '{risk.title}' updated")
     log_audit(
@@ -600,27 +645,26 @@ def update_risk(
         actor_id=current_user.id,
         decision_id=risk.decision_id,
     )
-    db.commit()
-    db.refresh(risk)
-    return RiskOut.model_validate(risk)
+    refreshed = find_one_doc(db, "risks", Risk, {"_id": str(risk.id)}) or risk
+    return RiskOut.model_validate(refreshed)
 
 
 @router.delete("/risks/{risk_id}")
 def delete_risk(
     risk_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Soft delete a risk."""
-    risk = db.scalar(select(Risk).where(Risk.id == risk_id, Risk.deleted_at.is_(None)))
+    risk = find_one_doc(db, "risks", Risk, not_deleted({"_id": str(risk_id)}))
     if not risk:
         raise NotFoundError(message="Risk not found.")
-    decision = db.scalar(select(Decision).where(Decision.id == risk.decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(risk.decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "delete risk assessments")
 
-    risk.deleted_at = datetime.now(UTC)
+    update_doc_fields(db, "risks", risk.id, {"deleted_at": datetime.now(UTC)})
     create_decision_snapshot(db, risk.decision_id, current_user.id, reason=f"Risk '{risk.title}' deleted")
     log_audit(
         db=db,
@@ -630,7 +674,6 @@ def delete_risk(
         actor_id=current_user.id,
         decision_id=risk.decision_id,
     )
-    db.commit()
     return {"status": "ok", "message": "Risk deleted."}
 
 
@@ -641,22 +684,24 @@ def add_stakeholder(
     decision_id: UUID,
     data: StakeholderCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> StakeholderOut:
     """Add a stakeholder to the decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "add stakeholders")
 
-    st = Stakeholder(
-        decision_id=decision_id,
-        user_id=data.user_id,
-        display_name=data.display_name.strip(),
-        stakeholder_role=data.stakeholder_role.strip() if data.stakeholder_role else None,
+    st = insert_doc(
+        db,
+        "stakeholders",
+        Stakeholder(
+            decision_id=decision_id,
+            user_id=data.user_id,
+            display_name=data.display_name.strip(),
+            stakeholder_role=data.stakeholder_role.strip() if data.stakeholder_role else None,
+        ),
     )
-    db.add(st)
-    db.flush()
 
     create_decision_snapshot(db, decision_id, current_user.id, reason=f"Stakeholder '{st.display_name}' added")
     log_audit(
@@ -667,8 +712,6 @@ def add_stakeholder(
         actor_id=current_user.id,
         decision_id=decision_id,
     )
-    db.commit()
-    db.refresh(st)
     return StakeholderOut.model_validate(st)
 
 
@@ -676,18 +719,18 @@ def add_stakeholder(
 def delete_stakeholder(
     stakeholder_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Soft delete a stakeholder."""
-    st = db.scalar(select(Stakeholder).where(Stakeholder.id == stakeholder_id, Stakeholder.deleted_at.is_(None)))
+    st = find_one_doc(db, "stakeholders", Stakeholder, not_deleted({"_id": str(stakeholder_id)}))
     if not st:
         raise NotFoundError(message="Stakeholder not found.")
-    decision = db.scalar(select(Decision).where(Decision.id == st.decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(st.decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
     check_decision_matrix_permission(db, decision, current_user, "delete stakeholders")
 
-    st.deleted_at = datetime.now(UTC)
+    update_doc_fields(db, "stakeholders", st.id, {"deleted_at": datetime.now(UTC)})
     create_decision_snapshot(db, st.decision_id, current_user.id, reason=f"Stakeholder '{st.display_name}' deleted")
     log_audit(
         db=db,
@@ -697,5 +740,4 @@ def delete_stakeholder(
         actor_id=current_user.id,
         decision_id=st.decision_id,
     )
-    db.commit()
     return {"status": "ok", "message": "Stakeholder removed."}

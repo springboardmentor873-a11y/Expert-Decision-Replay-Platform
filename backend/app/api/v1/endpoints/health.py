@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.api.deps import get_db
 from app.core.config import settings
@@ -10,7 +10,7 @@ router = APIRouter(tags=["health"])
 
 
 @router.get("/health", response_model=HealthResponse)
-def api_health(db: Session = Depends(get_db)) -> HealthResponse:
+def api_health(db: Database = Depends(get_db)) -> HealthResponse:
     database = "ok"
     try:
         ping_session(db)

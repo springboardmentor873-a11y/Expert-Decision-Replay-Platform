@@ -1,11 +1,13 @@
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+
+from fastapi import APIRouter, Depends, status
+from pymongo import ASCENDING, DESCENDING
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db
-from app.core.exceptions import NotFoundError, ForbiddenError
+from app.core.exceptions import ForbiddenError, NotFoundError
+from app.db.base import find_many_docs, find_one_doc, insert_doc, not_deleted, update_doc_fields
 from app.models.collaboration import Comment, Discussion, MeetingNote
 from app.models.decision import Decision
 from app.models.identity import Role, User, UserProfile
@@ -16,23 +18,24 @@ from app.schemas.collaboration import (
     DiscussionOut,
     MeetingNoteCreate,
     MeetingNoteOut,
-    MeetingNoteUpdate,
 )
 from app.services.audit_service import log_audit
 
 router = APIRouter(tags=["discussions & meeting notes"])
 
 
-def build_comment_out(db: Session, c: Comment) -> CommentOut:
-    author = db.scalar(select(User).where(User.id == c.author_id))
-    profile = db.scalar(select(UserProfile).where(UserProfile.user_id == c.author_id)) if author else None
+def build_comment_out(db: Database, c: Comment) -> CommentOut:
+    author = find_one_doc(db, "users", User, {"_id": str(c.author_id)})
+    profile = find_one_doc(db, "user_profiles", UserProfile, {"user_id": c.author_id}) if author else None
     author_name = profile.full_name if profile else (author.email if author else "Unknown")
 
-    replies = db.scalars(
-        select(Comment)
-        .where(Comment.parent_id == c.id, Comment.deleted_at.is_(None))
-        .order_by(Comment.created_at)
-    ).all()
+    replies = find_many_docs(
+        db,
+        "comments",
+        Comment,
+        not_deleted({"parent_id": c.id}),
+        sort=[("created_at", ASCENDING)],
+    )
     reply_outs = [build_comment_out(db, r) for r in replies]
 
     return CommentOut(
@@ -53,26 +56,30 @@ def build_comment_out(db: Session, c: Comment) -> CommentOut:
 def list_discussions(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[DiscussionOut]:
     """List discussion threads for a decision with nested comments."""
-    threads = db.scalars(
-        select(Discussion)
-        .where(Discussion.decision_id == decision_id, Discussion.deleted_at.is_(None))
-        .order_by(Discussion.created_at.desc())
-    ).all()
+    threads = find_many_docs(
+        db,
+        "discussions",
+        Discussion,
+        not_deleted({"decision_id": decision_id}),
+        sort=[("created_at", DESCENDING)],
+    )
 
     results = []
     for d in threads:
-        creator = db.scalar(select(User).where(User.id == d.created_by_id))
-        c_prof = db.scalar(select(UserProfile).where(UserProfile.user_id == d.created_by_id)) if creator else None
+        creator = find_one_doc(db, "users", User, {"_id": str(d.created_by_id)})
+        c_prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": d.created_by_id}) if creator else None
         c_name = c_prof.full_name if c_prof else (creator.email if creator else "Unknown")
 
-        top_comments = db.scalars(
-            select(Comment)
-            .where(Comment.discussion_id == d.id, Comment.parent_id.is_(None), Comment.deleted_at.is_(None))
-            .order_by(Comment.created_at)
-        ).all()
+        top_comments = find_many_docs(
+            db,
+            "comments",
+            Comment,
+            not_deleted({"discussion_id": d.id, "parent_id": None}),
+            sort=[("created_at", ASCENDING)],
+        )
         c_outs = [build_comment_out(db, c) for c in top_comments]
 
         results.append(
@@ -95,30 +102,34 @@ def create_discussion(
     decision_id: UUID,
     data: DiscussionCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DiscussionOut:
     """Create a new discussion thread."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
-    disc = Discussion(
-        decision_id=decision_id,
-        title=data.title.strip(),
-        created_by_id=current_user.id,
+    disc = insert_doc(
+        db,
+        "discussions",
+        Discussion(
+            decision_id=decision_id,
+            title=data.title.strip(),
+            created_by_id=current_user.id,
+        ),
     )
-    db.add(disc)
-    db.flush()
 
     comment_outs = []
     if data.initial_comment:
-        comm = Comment(
-            discussion_id=disc.id,
-            author_id=current_user.id,
-            body=data.initial_comment.strip(),
+        comm = insert_doc(
+            db,
+            "comments",
+            Comment(
+                discussion_id=disc.id,
+                author_id=current_user.id,
+                body=data.initial_comment.strip(),
+            ),
         )
-        db.add(comm)
-        db.flush()
         comment_outs.append(build_comment_out(db, comm))
 
     log_audit(
@@ -129,10 +140,8 @@ def create_discussion(
         actor_id=current_user.id,
         decision_id=decision_id,
     )
-    db.commit()
-    db.refresh(disc)
 
-    profile = db.scalar(select(UserProfile).where(UserProfile.user_id == current_user.id))
+    profile = find_one_doc(db, "user_profiles", UserProfile, {"user_id": current_user.id})
     return DiscussionOut(
         id=disc.id,
         decision_id=disc.decision_id,
@@ -150,21 +159,23 @@ def add_comment(
     discussion_id: UUID,
     data: CommentCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> CommentOut:
     """Add a comment or reply to a discussion thread."""
-    disc = db.scalar(select(Discussion).where(Discussion.id == discussion_id, Discussion.deleted_at.is_(None)))
+    disc = find_one_doc(db, "discussions", Discussion, not_deleted({"_id": str(discussion_id)}))
     if not disc:
         raise NotFoundError(message="Discussion not found.")
 
-    comm = Comment(
-        discussion_id=discussion_id,
-        parent_id=data.parent_id,
-        author_id=current_user.id,
-        body=data.body.strip(),
+    comm = insert_doc(
+        db,
+        "comments",
+        Comment(
+            discussion_id=discussion_id,
+            parent_id=data.parent_id,
+            author_id=current_user.id,
+            body=data.body.strip(),
+        ),
     )
-    db.add(comm)
-    db.flush()
 
     log_audit(
         db=db,
@@ -174,8 +185,6 @@ def add_comment(
         actor_id=current_user.id,
         decision_id=disc.decision_id,
     )
-    db.commit()
-    db.refresh(comm)
 
     return build_comment_out(db, comm)
 
@@ -184,20 +193,19 @@ def add_comment(
 def delete_comment(
     comment_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Soft delete a comment."""
-    comm = db.scalar(select(Comment).where(Comment.id == comment_id, Comment.deleted_at.is_(None)))
+    comm = find_one_doc(db, "comments", Comment, not_deleted({"_id": str(comment_id)}))
     if not comm:
         raise NotFoundError(message="Comment not found.")
 
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     is_admin = user_role and user_role.code == "administrator"
     if comm.author_id != current_user.id and not is_admin:
         raise ForbiddenError(message="You can only delete your own comments.")
 
-    comm.deleted_at = datetime.now(UTC)
-    db.commit()
+    update_doc_fields(db, "comments", comm.id, {"deleted_at": datetime.now(UTC)})
     return {"status": "ok", "message": "Comment deleted."}
 
 
@@ -207,18 +215,20 @@ def delete_comment(
 def list_meeting_notes(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[MeetingNoteOut]:
     """List meeting notes for a decision."""
-    notes = db.scalars(
-        select(MeetingNote)
-        .where(MeetingNote.decision_id == decision_id, MeetingNote.deleted_at.is_(None))
-        .order_by(MeetingNote.occurred_at.desc())
-    ).all()
+    notes = find_many_docs(
+        db,
+        "meeting_notes",
+        MeetingNote,
+        not_deleted({"decision_id": decision_id}),
+        sort=[("occurred_at", DESCENDING)],
+    )
     results = []
     for n in notes:
-        rec = db.scalar(select(User).where(User.id == n.recorded_by_id))
-        prof = db.scalar(select(UserProfile).where(UserProfile.user_id == n.recorded_by_id)) if rec else None
+        rec = find_one_doc(db, "users", User, {"_id": str(n.recorded_by_id)})
+        prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": n.recorded_by_id}) if rec else None
         rec_name = prof.full_name if prof else (rec.email if rec else "Unknown")
         results.append(
             MeetingNoteOut(
@@ -241,22 +251,24 @@ def add_meeting_note(
     decision_id: UUID,
     data: MeetingNoteCreate,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> MeetingNoteOut:
     """Record notes from a decision-making stakeholder meeting."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
-    note = MeetingNote(
-        decision_id=decision_id,
-        title=data.title.strip(),
-        body=data.body.strip(),
-        occurred_at=data.occurred_at,
-        recorded_by_id=current_user.id,
+    note = insert_doc(
+        db,
+        "meeting_notes",
+        MeetingNote(
+            decision_id=decision_id,
+            title=data.title.strip(),
+            body=data.body.strip(),
+            occurred_at=data.occurred_at,
+            recorded_by_id=current_user.id,
+        ),
     )
-    db.add(note)
-    db.flush()
 
     log_audit(
         db=db,
@@ -266,10 +278,8 @@ def add_meeting_note(
         actor_id=current_user.id,
         decision_id=decision_id,
     )
-    db.commit()
-    db.refresh(note)
 
-    profile = db.scalar(select(UserProfile).where(UserProfile.user_id == current_user.id))
+    profile = find_one_doc(db, "user_profiles", UserProfile, {"user_id": current_user.id})
     return MeetingNoteOut(
         id=note.id,
         decision_id=note.decision_id,
@@ -287,13 +297,12 @@ def add_meeting_note(
 def delete_meeting_note(
     note_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Soft delete a meeting note."""
-    note = db.scalar(select(MeetingNote).where(MeetingNote.id == note_id, MeetingNote.deleted_at.is_(None)))
+    note = find_one_doc(db, "meeting_notes", MeetingNote, not_deleted({"_id": str(note_id)}))
     if not note:
         raise NotFoundError(message="Meeting note not found.")
 
-    note.deleted_at = datetime.now(UTC)
-    db.commit()
+    update_doc_fields(db, "meeting_notes", note.id, {"deleted_at": datetime.now(UTC)})
     return {"status": "ok", "message": "Meeting note deleted."}

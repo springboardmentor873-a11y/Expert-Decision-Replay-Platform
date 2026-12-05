@@ -1,32 +1,32 @@
-from datetime import datetime, UTC, timedelta
-from uuid import UUID
-from sqlalchemy import select, func, distinct
-from sqlalchemy.orm import Session
+from datetime import UTC, datetime, timedelta
 
-from app.models.collaboration import Approval, AuditLog, Notification
+from pymongo import DESCENDING
+from pymongo.database import Database
+
+from app.db.base import find_many_docs, find_one_doc, not_deleted
+from app.models.collaboration import Approval, AuditLog
 from app.models.decision import Decision
-from app.models.identity import Role, Team, User
+from app.models.identity import Role, User
 from app.models.taxonomy import DecisionCategory
 
 
-def get_dashboard_stats(db: Session, current_user: User) -> dict:
+def get_dashboard_stats(db: Database, current_user: User) -> dict:
     """Generate real KPI metrics and feeds tailored to the current user's role."""
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     role_code = user_role.code if user_role else "employee"
 
     if role_code == "administrator":
-        total_users = db.scalar(select(func.count(User.id)).where(User.deleted_at.is_(None))) or 0
-        active_users = db.scalar(select(func.count(User.id)).where(User.is_active == True, User.deleted_at.is_(None))) or 0
-        total_decisions = db.scalar(select(func.count(Decision.id)).where(Decision.deleted_at.is_(None))) or 0
-        pending_approvals = db.scalar(select(func.count(Approval.id)).where(Approval.status == "pending")) or 0
-        approved_decisions = db.scalar(select(func.count(Decision.id)).where(Decision.status == "approved", Decision.deleted_at.is_(None))) or 0
+        total_users = db["users"].count_documents({"deleted_at": None})
+        active_users = db["users"].count_documents({"is_active": True, "deleted_at": None})
+        total_decisions = db["decisions"].count_documents({"deleted_at": None})
+        pending_approvals = db["approvals"].count_documents({"status": "pending"})
+        approved_decisions = db["decisions"].count_documents({"status": "approved", "deleted_at": None})
 
         completion_rate = round((approved_decisions / total_decisions * 100), 1) if total_decisions > 0 else 100.0
 
-        # Recent audit logs
-        recent_logs = db.scalars(
-            select(AuditLog).order_by(AuditLog.created_at.desc()).limit(8)
-        ).all()
+        recent_logs = find_many_docs(
+            db, "audit_logs", AuditLog, {}, sort=[("created_at", DESCENDING)], limit=8
+        )
         activity_feed = [
             {
                 "id": str(log.id),
@@ -52,26 +52,35 @@ def get_dashboard_stats(db: Session, current_user: User) -> dict:
         }
 
     elif role_code == "manager":
-        team_decisions = db.scalar(select(func.count(Decision.id)).where(Decision.deleted_at.is_(None))) or 0
-        pending_approvals = db.scalar(
-            select(func.count(Approval.id))
-            .join(Role, Approval.required_role_id == Role.id)
-            .where(Role.code == "manager", Approval.status == "pending")
-        ) or 0
-        approved_count = db.scalar(
-            select(func.count(Approval.id))
-            .join(Role, Approval.required_role_id == Role.id)
-            .where(Role.code == "manager", Approval.status == "approved")
-        ) or 0
+        team_decisions = db["decisions"].count_documents({"deleted_at": None})
+        mgr_role = find_one_doc(db, "roles", Role, {"code": "manager"})
+        mgr_role_id = str(mgr_role.id) if mgr_role else None
 
-        # Pending approvals list
-        pending_records = db.scalars(
-            select(Decision)
-            .join(Approval, Approval.decision_id == Decision.id)
-            .join(Role, Approval.required_role_id == Role.id)
-            .where(Role.code == "manager", Approval.status == "pending", Decision.deleted_at.is_(None))
-            .limit(5)
-        ).all()
+        pending_approvals = (
+            db["approvals"].count_documents({"required_role_id": mgr_role_id, "status": "pending"})
+            if mgr_role_id
+            else 0
+        )
+        approved_count = (
+            db["approvals"].count_documents({"required_role_id": mgr_role_id, "status": "approved"})
+            if mgr_role_id
+            else 0
+        )
+
+        pending_records: list[Decision] = []
+        if mgr_role_id:
+            pending_apprs = find_many_docs(
+                db, "approvals", Approval, {"required_role_id": mgr_role_id, "status": "pending"}
+            )
+            dec_ids = [str(a.decision_id) for a in pending_apprs]
+            if dec_ids:
+                pending_records = find_many_docs(
+                    db,
+                    "decisions",
+                    Decision,
+                    not_deleted({"_id": {"$in": dec_ids}}),
+                    limit=5,
+                )
 
         recent_items = [
             {"id": str(d.id), "title": d.title, "status": d.status, "created_at": d.created_at.isoformat()}
@@ -91,24 +100,39 @@ def get_dashboard_stats(db: Session, current_user: User) -> dict:
         }
 
     elif role_code == "reviewer":
-        pending_reviews = db.scalar(
-            select(func.count(Approval.id))
-            .join(Role, Approval.required_role_id == Role.id)
-            .where(Role.code == "reviewer", Approval.status == "pending")
-        ) or 0
-        reviewed_count = db.scalar(
-            select(func.count(Approval.id))
-            .join(Role, Approval.required_role_id == Role.id)
-            .where(Role.code == "reviewer", Approval.status.in_(["approved", "rejected", "changes_requested"]))
-        ) or 0
+        rev_role = find_one_doc(db, "roles", Role, {"code": "reviewer"})
+        rev_role_id = str(rev_role.id) if rev_role else None
 
-        pending_records = db.scalars(
-            select(Decision)
-            .join(Approval, Approval.decision_id == Decision.id)
-            .join(Role, Approval.required_role_id == Role.id)
-            .where(Role.code == "reviewer", Approval.status == "pending", Decision.deleted_at.is_(None))
-            .limit(5)
-        ).all()
+        pending_reviews = (
+            db["approvals"].count_documents({"required_role_id": rev_role_id, "status": "pending"})
+            if rev_role_id
+            else 0
+        )
+        reviewed_count = (
+            db["approvals"].count_documents(
+                {
+                    "required_role_id": rev_role_id,
+                    "status": {"$in": ["approved", "rejected", "changes_requested"]},
+                }
+            )
+            if rev_role_id
+            else 0
+        )
+
+        pending_records = []
+        if rev_role_id:
+            pending_apprs = find_many_docs(
+                db, "approvals", Approval, {"required_role_id": rev_role_id, "status": "pending"}
+            )
+            dec_ids = [str(a.decision_id) for a in pending_apprs]
+            if dec_ids:
+                pending_records = find_many_docs(
+                    db,
+                    "decisions",
+                    Decision,
+                    not_deleted({"_id": {"$in": dec_ids}}),
+                    limit=5,
+                )
 
         recent_items = [
             {"id": str(d.id), "title": d.title, "status": d.status, "created_at": d.created_at.isoformat()}
@@ -127,32 +151,28 @@ def get_dashboard_stats(db: Session, current_user: User) -> dict:
         }
 
     else:  # Employee
-        total_decisions = db.scalar(
-            select(func.count(Decision.id)).where(Decision.deleted_at.is_(None))
-        ) or 0
-        total_drafts = db.scalar(
-            select(func.count(Decision.id)).where(Decision.status == "draft", Decision.deleted_at.is_(None))
-        ) or 0
-        total_in_review = db.scalar(
-            select(func.count(Decision.id)).where(Decision.status.in_(["in_review", "in_approval"]), Decision.deleted_at.is_(None))
-        ) or 0
-        total_approved = db.scalar(
-            select(func.count(Decision.id)).where(Decision.status == "approved", Decision.deleted_at.is_(None))
-        ) or 0
+        total_decisions = db["decisions"].count_documents({"deleted_at": None})
+        total_drafts = db["decisions"].count_documents({"status": "draft", "deleted_at": None})
+        total_in_review = db["decisions"].count_documents(
+            {"status": {"$in": ["in_review", "in_approval"]}, "deleted_at": None}
+        )
+        total_approved = db["decisions"].count_documents({"status": "approved", "deleted_at": None})
 
-        my_authored = db.scalar(
-            select(func.count(Decision.id)).where(Decision.owner_id == current_user.id, Decision.deleted_at.is_(None))
-        ) or 0
-        my_drafts = db.scalar(
-            select(func.count(Decision.id)).where(Decision.owner_id == current_user.id, Decision.status == "draft", Decision.deleted_at.is_(None))
-        ) or 0
+        my_authored = db["decisions"].count_documents(
+            {"owner_id": str(current_user.id), "deleted_at": None}
+        )
+        my_drafts = db["decisions"].count_documents(
+            {"owner_id": str(current_user.id), "status": "draft", "deleted_at": None}
+        )
 
-        recent_records = db.scalars(
-            select(Decision)
-            .where(Decision.deleted_at.is_(None))
-            .order_by(Decision.updated_at.desc())
-            .limit(5)
-        ).all()
+        recent_records = find_many_docs(
+            db,
+            "decisions",
+            Decision,
+            not_deleted(),
+            sort=[("updated_at", DESCENDING)],
+            limit=5,
+        )
 
         recent_items = [
             {"id": str(d.id), "title": d.title, "status": d.status, "created_at": d.created_at.isoformat()}
@@ -175,27 +195,19 @@ def get_dashboard_stats(db: Session, current_user: User) -> dict:
         }
 
 
-def get_analytics_overview(db: Session) -> dict:
+def get_analytics_overview(db: Database) -> dict:
     """Compute aggregate analytics for charts and reporting."""
-    # Decisions by Status
     statuses = ["draft", "in_review", "in_approval", "approved", "rejected", "changes_requested", "closed"]
     status_counts = {}
     for s in statuses:
-        cnt = db.scalar(
-            select(func.count(Decision.id)).where(Decision.status == s, Decision.deleted_at.is_(None))
-        ) or 0
-        status_counts[s] = cnt
+        status_counts[s] = db["decisions"].count_documents({"status": s, "deleted_at": None})
 
-    # Decisions by Category
-    categories = db.scalars(select(DecisionCategory).where(DecisionCategory.deleted_at.is_(None))).all()
+    categories = find_many_docs(db, "decision_categories", DecisionCategory, not_deleted())
     categories_breakdown = []
     for cat in categories:
-        count = db.scalar(
-            select(func.count(Decision.id)).where(Decision.category_id == cat.id, Decision.deleted_at.is_(None))
-        ) or 0
+        count = db["decisions"].count_documents({"category_id": str(cat.id), "deleted_at": None})
         categories_breakdown.append({"category": cat.name, "name": cat.name, "count": count})
 
-    # Decisions over time (last 6 months)
     time_series = []
     now = datetime.now(UTC)
     for i in range(5, -1, -1):
@@ -206,21 +218,19 @@ def get_analytics_overview(db: Session) -> dict:
             end_win = start_win.replace(year=start_win.year + 1, month=1)
         else:
             end_win = start_win.replace(month=start_win.month + 1)
-        count = db.scalar(
-            select(func.count(Decision.id)).where(
-                Decision.created_at >= start_win,
-                Decision.created_at < end_win,
-                Decision.deleted_at.is_(None),
-            )
-        ) or 0
+        count = db["decisions"].count_documents(
+            {
+                "created_at": {"$gte": start_win, "$lt": end_win},
+                "deleted_at": None,
+            }
+        )
         time_series.append({"period": month_label, "date": month_label, "count": count})
 
-    # Overall metrics
-    total_decisions = db.scalar(select(func.count(Decision.id)).where(Decision.deleted_at.is_(None))) or 0
+    total_decisions = db["decisions"].count_documents({"deleted_at": None})
     approved_decisions = status_counts.get("approved", 0)
     pending_decisions = status_counts.get("in_review", 0) + status_counts.get("in_approval", 0)
-    active_authors = db.scalar(select(func.count(distinct(Decision.owner_id))).where(Decision.deleted_at.is_(None))) or 0
-    total_active_users = db.scalar(select(func.count(User.id)).where(User.is_active == True, User.deleted_at.is_(None))) or 0
+    active_authors = len(db["decisions"].distinct("owner_id", {"deleted_at": None}))
+    total_active_users = db["users"].count_documents({"is_active": True, "deleted_at": None})
     completion_rate = round((approved_decisions / total_decisions * 100), 1) if total_decisions > 0 else 0.0
 
     return {
@@ -239,6 +249,6 @@ def get_analytics_overview(db: Session) -> dict:
         "user_activity": {
             "active_authors": active_authors,
             "total_active_users": total_active_users,
-            "total_teams": db.scalar(select(func.count(Team.id)).where(Team.deleted_at.is_(None))) or 0,
+            "total_teams": db["teams"].count_documents({"deleted_at": None}),
         },
     }

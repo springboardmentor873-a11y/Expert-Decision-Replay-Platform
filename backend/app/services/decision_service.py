@@ -1,8 +1,9 @@
-from datetime import datetime, UTC
 from uuid import UUID
-from sqlalchemy import select, func, or_
-from sqlalchemy.orm import Session
 
+from pymongo import ASCENDING
+from pymongo.database import Database
+
+from app.db.base import find_many_docs, find_one_doc, not_deleted
 from app.models.collaboration import Approval
 from app.models.decision import (
     Alternative,
@@ -25,14 +26,16 @@ from app.schemas.taxonomy import CategoryOut, TagOut
 
 
 def calculate_alternative_scores(
-    db: Session,
+    db: Database,
     decision_id: UUID,
 ) -> dict[UUID, float]:
     """Calculate weighted composite score (0-100) for all alternatives of a decision."""
-    criteria = db.scalars(
-        select(EvaluationCriterion)
-        .where(EvaluationCriterion.decision_id == decision_id, EvaluationCriterion.deleted_at.is_(None))
-    ).all()
+    criteria = find_many_docs(
+        db,
+        "evaluation_criteria",
+        EvaluationCriterion,
+        not_deleted({"decision_id": decision_id}),
+    )
 
     if not criteria:
         return {}
@@ -43,11 +46,13 @@ def calculate_alternative_scores(
 
     criteria_map = {c.id: float(c.weight) for c in criteria}
 
-    evaluations = db.scalars(
-        select(AlternativeEvaluation).where(AlternativeEvaluation.decision_id == decision_id)
-    ).all()
+    evaluations = find_many_docs(
+        db,
+        "alternative_evaluations",
+        AlternativeEvaluation,
+        {"decision_id": decision_id},
+    )
 
-    # Group scores by alternative
     alt_scores: dict[UUID, float] = {}
     alt_weights: dict[UUID, float] = {}
 
@@ -58,7 +63,7 @@ def calculate_alternative_scores(
             alt_scores[ev.alternative_id] = alt_scores.get(ev.alternative_id, 0.0) + (score * weight)
             alt_weights[ev.alternative_id] = alt_weights.get(ev.alternative_id, 0.0) + weight
 
-    result = {}
+    result: dict[UUID, float] = {}
     for alt_id, weighted_sum in alt_scores.items():
         w = alt_weights.get(alt_id, 0.0)
         if w > 0:
@@ -67,53 +72,54 @@ def calculate_alternative_scores(
     return result
 
 
-def build_decision_out(db: Session, d: Decision) -> DecisionOut:
-    """Build a rich DecisionOut schema object from a Decision model."""
-    owner = db.scalar(select(User).where(User.id == d.owner_id))
-    owner_profile = db.scalar(select(UserProfile).where(UserProfile.user_id == d.owner_id)) if owner else None
+def build_decision_out(db: Database, d: Decision) -> DecisionOut:
+    """Build a rich DecisionOut schema object from a Decision document."""
+    owner = find_one_doc(db, "users", User, {"_id": str(d.owner_id)})
+    owner_profile = find_one_doc(db, "user_profiles", UserProfile, {"user_id": d.owner_id}) if owner else None
     owner_name = owner_profile.full_name if owner_profile else (owner.email if owner else "Unknown")
 
     category = None
     if d.category_id:
-        c = db.scalar(select(DecisionCategory).where(DecisionCategory.id == d.category_id))
+        c = find_one_doc(db, "decision_categories", DecisionCategory, {"_id": str(d.category_id)})
         if c:
             category = CategoryOut.model_validate(c)
 
     team_name = None
     if d.team_id:
-        t = db.scalar(select(Team).where(Team.id == d.team_id))
+        t = find_one_doc(db, "teams", Team, {"_id": str(d.team_id)})
         if t:
             team_name = t.name
 
     selected_alt_title = None
     if d.selected_alternative_id:
-        sa = db.scalar(select(Alternative).where(Alternative.id == d.selected_alternative_id))
+        sa = find_one_doc(db, "alternatives", Alternative, {"_id": str(d.selected_alternative_id)})
         if sa:
             selected_alt_title = sa.title
 
-    tags = db.scalars(
-        select(DecisionTag)
-        .join(DecisionTagLink, DecisionTagLink.tag_id == DecisionTag.id)
-        .where(DecisionTagLink.decision_id == d.id)
-    ).all()
-    tag_outs = [TagOut.model_validate(t) for t in tags]
+    links = find_many_docs(db, "decision_tag_links", DecisionTagLink, {"decision_id": d.id})
+    tag_outs: list[TagOut] = []
+    if links:
+        tag_ids = [str(link.tag_id) for link in links]
+        tags = find_many_docs(db, "decision_tags", DecisionTag, {"_id": {"$in": tag_ids}})
+        tag_outs = [TagOut.model_validate(t) for t in tags]
 
-    alt_count = db.scalar(
-        select(func.count(Alternative.id))
-        .where(Alternative.decision_id == d.id, Alternative.deleted_at.is_(None))
-    ) or 0
+    alt_count = db["alternatives"].count_documents(
+        {"decision_id": str(d.id), "deleted_at": None}
+    )
 
     current_approval_step = None
     current_approval_role = None
     if d.status in ("in_review", "in_approval"):
-        pending_appr = db.scalar(
-            select(Approval)
-            .where(Approval.decision_id == d.id, Approval.status == "pending")
-            .order_by(Approval.step_order)
+        pending_appr = find_one_doc(
+            db,
+            "approvals",
+            Approval,
+            {"decision_id": d.id, "status": "pending"},
+            sort=[("step_order", ASCENDING)],
         )
         if pending_appr:
             current_approval_step = pending_appr.step_name
-            req_role = db.scalar(select(Role).where(Role.id == pending_appr.required_role_id))
+            req_role = find_one_doc(db, "roles", Role, {"_id": str(pending_appr.required_role_id)})
             current_approval_role = req_role.code if req_role else None
 
     return DecisionOut(
@@ -143,37 +149,39 @@ def build_decision_out(db: Session, d: Decision) -> DecisionOut:
     )
 
 
-def build_decision_detail_out(db: Session, d: Decision) -> DecisionDetailOut:
+def build_decision_detail_out(db: Database, d: Decision) -> DecisionDetailOut:
     """Build full DecisionDetailOut with alternatives, calculated scores, criteria, risks, and stakeholders."""
     base_out = build_decision_out(db, d)
     scores = calculate_alternative_scores(db, d.id)
 
-    alts = db.scalars(
-        select(Alternative)
-        .where(Alternative.decision_id == d.id, Alternative.deleted_at.is_(None))
-        .order_by(Alternative.sort_order)
-    ).all()
+    alts = find_many_docs(
+        db,
+        "alternatives",
+        Alternative,
+        not_deleted({"decision_id": d.id}),
+        sort=[("sort_order", ASCENDING)],
+    )
     alt_outs = []
     for a in alts:
         ao = AlternativeOut.model_validate(a)
         ao.total_score = scores.get(a.id)
         alt_outs.append(ao)
 
-    crits = db.scalars(
-        select(EvaluationCriterion)
-        .where(EvaluationCriterion.decision_id == d.id, EvaluationCriterion.deleted_at.is_(None))
-        .order_by(EvaluationCriterion.sort_order)
-    ).all()
+    crits = find_many_docs(
+        db,
+        "evaluation_criteria",
+        EvaluationCriterion,
+        not_deleted({"decision_id": d.id}),
+        sort=[("sort_order", ASCENDING)],
+    )
     crit_outs = [CriterionOut.model_validate(c) for c in crits]
 
-    risks = db.scalars(
-        select(Risk).where(Risk.decision_id == d.id, Risk.deleted_at.is_(None))
-    ).all()
+    risks = find_many_docs(db, "risks", Risk, not_deleted({"decision_id": d.id}))
     risk_outs = [RiskOut.model_validate(r) for r in risks]
 
-    stakeholders = db.scalars(
-        select(Stakeholder).where(Stakeholder.decision_id == d.id, Stakeholder.deleted_at.is_(None))
-    ).all()
+    stakeholders = find_many_docs(
+        db, "stakeholders", Stakeholder, not_deleted({"decision_id": d.id})
+    )
     stakeholder_outs = [StakeholderOut.model_validate(s) for s in stakeholders]
 
     return DecisionDetailOut(

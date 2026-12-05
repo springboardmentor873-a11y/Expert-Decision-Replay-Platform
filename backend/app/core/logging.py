@@ -26,7 +26,7 @@ def configure_logging() -> None:
             },
             "loggers": {
                 "uvicorn": {"level": settings.log_level.upper(), "propagate": True},
-                "sqlalchemy.engine": {
+                "pymongo": {
                     "level": "WARNING" if not settings.debug else "INFO",
                     "propagate": True,
                 },

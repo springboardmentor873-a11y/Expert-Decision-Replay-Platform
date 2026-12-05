@@ -1,19 +1,16 @@
-from sqlalchemy.engine import Engine
-from sqlalchemy import text
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
-from app.db.session import engine
+from app.db.session import get_database
 
 
-def database_is_reachable(bind: Engine | None = None) -> bool:
-    target = bind or engine
+def database_is_reachable(db: Database | None = None) -> bool:
+    target = db if db is not None else get_database()
     try:
-        with target.connect() as connection:
-            connection.execute(text("SELECT 1"))
+        target.command("ping")
         return True
     except Exception:
         return False
 
 
-def ping_session(db: Session) -> None:
-    db.execute(text("SELECT 1"))
+def ping_session(db: Database) -> None:
+    db.command("ping")

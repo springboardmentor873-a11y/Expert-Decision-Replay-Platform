@@ -1,14 +1,14 @@
-from datetime import datetime, UTC
 from typing import Any
 from uuid import UUID
 
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
+from app.db.base import insert_doc
 from app.models.collaboration import AuditLog
 
 
 def log_audit(
-    db: Session,
+    db: Database,
     action: str,
     entity_type: str,
     entity_id: UUID,
@@ -18,7 +18,7 @@ def log_audit(
     user_agent: str | None = None,
     extra: dict[str, Any] | None = None,
 ) -> AuditLog:
-    """Record an immutable audit log entry in the database."""
+    """Record an immutable audit log entry in MongoDB."""
     log_entry = AuditLog(
         actor_id=actor_id,
         action=action,
@@ -29,6 +29,4 @@ def log_audit(
         user_agent=user_agent,
         extra=extra or {},
     )
-    db.add(log_entry)
-    db.flush()
-    return log_entry
+    return insert_doc(db, "audit_logs", log_entry)

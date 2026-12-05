@@ -1,10 +1,11 @@
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Response, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+
+from fastapi import APIRouter, Depends, Response
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db
 from app.core.exceptions import NotFoundError
+from app.db.base import find_one_doc, not_deleted
 from app.models.decision import Decision
 from app.models.identity import User
 from app.services.report_service import (
@@ -20,10 +21,10 @@ router = APIRouter(prefix="/reports", tags=["reports & exports"])
 def download_decision_pdf_report(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     """Download complete PDF case file report for a decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
@@ -33,7 +34,7 @@ def download_decision_pdf_report(
     return Response(
         content=pdf_buffer.getvalue(),
         media_type="application/pdf",
-        headers={"Content-Disposition": f"attachment; filename=\"{filename}\""},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
@@ -41,10 +42,10 @@ def download_decision_pdf_report(
 def download_decision_excel_report(
     decision_id: UUID,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     """Download full structured Excel workbook for a decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise NotFoundError(message="Decision not found.")
 
@@ -54,14 +55,14 @@ def download_decision_excel_report(
     return Response(
         content=excel_buffer.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=\"{filename}\""},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )
 
 
 @router.get("/summary/excel")
 def download_decisions_summary_excel(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ):
     """Download enterprise decisions summary report in Excel."""
     excel_buffer = generate_summary_excel(db)
@@ -70,5 +71,5 @@ def download_decisions_summary_excel(
     return Response(
         content=excel_buffer.getvalue(),
         media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-        headers={"Content-Disposition": f"attachment; filename=\"{filename}\""},
+        headers={"Content-Disposition": f'attachment; filename="{filename}"'},
     )

@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db
 from app.models.identity import User
@@ -12,7 +12,7 @@ router = APIRouter(prefix="/dashboard", tags=["dashboard"])
 @router.get("/stats", response_model=DashboardStatsOut)
 def get_user_dashboard(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> DashboardStatsOut:
     """Retrieve role-specific dashboard metrics, pending actions, and activity feeds."""
     stats = get_dashboard_stats(db, current_user)

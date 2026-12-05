@@ -1,72 +1,77 @@
-from datetime import datetime, UTC
+from datetime import UTC, datetime
 from uuid import UUID
-from fastapi import HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
+from fastapi import HTTPException, status
+from pymongo import ASCENDING
+from pymongo.database import Database
+
+from app.db.base import find_many_docs, find_one_doc, insert_doc, not_deleted, update_doc_fields
 from app.models.collaboration import Approval, ApprovalStep, ApprovalWorkflow
-from app.models.decision import Alternative, Decision
+from app.models.decision import Decision
 from app.models.identity import Role, User
 from app.services.audit_service import log_audit
 from app.services.notification_service import create_notification, notify_users_with_role
 from app.services.version_service import create_decision_snapshot
 
 
-def get_default_or_first_workflow(db: Session) -> ApprovalWorkflow | None:
+def get_default_or_first_workflow(db: Database) -> ApprovalWorkflow | None:
     """Find default approval workflow or the first active one."""
-    wf = db.scalar(
-        select(ApprovalWorkflow).where(ApprovalWorkflow.is_default == True, ApprovalWorkflow.deleted_at.is_(None))
-    )
+    wf = find_one_doc(db, "approval_workflows", ApprovalWorkflow, not_deleted({"is_default": True}))
     if not wf:
-        wf = db.scalar(select(ApprovalWorkflow).where(ApprovalWorkflow.deleted_at.is_(None)))
+        wf = find_one_doc(db, "approval_workflows", ApprovalWorkflow, not_deleted())
     return wf
 
 
-def ensure_default_workflow_exists(db: Session) -> ApprovalWorkflow:
+def ensure_default_workflow_exists(db: Database) -> ApprovalWorkflow:
     """Ensure standard 3-tier enterprise workflow (Reviewer -> Manager -> Administrator) exists in DB."""
-    reviewer_role = db.scalar(select(Role).where(Role.code == "reviewer"))
-    manager_role = db.scalar(select(Role).where(Role.code == "manager"))
-    admin_role = db.scalar(select(Role).where(Role.code == "administrator"))
+    reviewer_role = find_one_doc(db, "roles", Role, {"code": "reviewer"})
+    manager_role = find_one_doc(db, "roles", Role, {"code": "manager"})
+    admin_role = find_one_doc(db, "roles", Role, {"code": "administrator"})
 
     wf = get_default_or_first_workflow(db)
     if not wf:
-        wf = ApprovalWorkflow(
-            name="Standard Three-Tier Enterprise Review & Administrator Sign-off",
-            description="Enterprise workflow: Technical Peer Review, followed by Management Review, finalized by Administrator Authorization.",
-            is_default=True,
+        wf = insert_doc(
+            db,
+            "approval_workflows",
+            ApprovalWorkflow(
+                name="Standard Three-Tier Enterprise Review & Administrator Sign-off",
+                description="Enterprise workflow: Technical Peer Review, followed by Management Review, finalized by Administrator Authorization.",
+                is_default=True,
+            ),
         )
-        db.add(wf)
-        db.flush()
 
-    steps = db.scalars(
-        select(ApprovalStep).where(ApprovalStep.workflow_id == wf.id).order_by(ApprovalStep.step_order)
-    ).all()
+    steps = find_many_docs(
+        db,
+        "approval_steps",
+        ApprovalStep,
+        {"workflow_id": wf.id},
+        sort=[("step_order", ASCENDING)],
+    )
 
     if len(steps) < 3 and admin_role:
         if not steps:
             if reviewer_role:
-                db.add(ApprovalStep(workflow_id=wf.id, step_order=1, name="Peer & Technical Architecture Review", required_role_id=reviewer_role.id))
+                insert_doc(db, "approval_steps", ApprovalStep(workflow_id=wf.id, step_order=1, name="Peer & Technical Architecture Review", required_role_id=reviewer_role.id))
             if manager_role:
-                db.add(ApprovalStep(workflow_id=wf.id, step_order=2, name="Department Management Evaluation", required_role_id=manager_role.id))
+                insert_doc(db, "approval_steps", ApprovalStep(workflow_id=wf.id, step_order=2, name="Department Management Evaluation", required_role_id=manager_role.id))
             if admin_role:
-                db.add(ApprovalStep(workflow_id=wf.id, step_order=3, name="Executive Administrator Final Authorization", required_role_id=admin_role.id))
+                insert_doc(db, "approval_steps", ApprovalStep(workflow_id=wf.id, step_order=3, name="Executive Administrator Final Authorization", required_role_id=admin_role.id))
         else:
             has_admin = any(s.required_role_id == admin_role.id for s in steps)
             if not has_admin:
                 next_order = max([s.step_order for s in steps], default=0) + 1
-                db.add(ApprovalStep(workflow_id=wf.id, step_order=next_order, name="Executive Administrator Final Authorization", required_role_id=admin_role.id))
-        db.flush()
+                insert_doc(db, "approval_steps", ApprovalStep(workflow_id=wf.id, step_order=next_order, name="Executive Administrator Final Authorization", required_role_id=admin_role.id))
 
     return wf
 
 
-def submit_decision_for_review(db: Session, decision_id: UUID, current_user: User) -> Decision:
+def submit_decision_for_review(db: Database, decision_id: UUID, current_user: User) -> Decision:
     """Submit a draft or changes_requested decision into the approval pipeline."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Decision not found")
 
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     role_code = user_role.code if user_role else "employee"
     is_authorized = (decision.owner_id == current_user.id) or (role_code in ("administrator", "manager", "reviewer"))
     if not is_authorized:
@@ -81,11 +86,8 @@ def submit_decision_for_review(db: Session, decision_id: UUID, current_user: Use
             detail=f"Cannot submit decision currently in '{decision.status}' status.",
         )
 
-    # Validate decision has at least 1 alternative
-    alt_count = db.scalar(
-        select(Alternative).where(Alternative.decision_id == decision_id, Alternative.deleted_at.is_(None))
-    )
-    if not alt_count:
+    alt_exists = db["alternatives"].find_one({"decision_id": str(decision_id), "deleted_at": None})
+    if not alt_exists:
         raise HTTPException(
             status_code=status.HTTP_400_BAD_REQUEST,
             detail="Decision must contain at least one proposed alternative before submission.",
@@ -94,31 +96,37 @@ def submit_decision_for_review(db: Session, decision_id: UUID, current_user: Use
     wf = ensure_default_workflow_exists(db)
     decision.approval_workflow_id = wf.id
     decision.status = "in_review"
+    update_doc_fields(
+        db,
+        "decisions",
+        decision_id,
+        {"approval_workflow_id": wf.id, "status": "in_review"},
+    )
 
-    # Clean existing pending/waiting approval steps
-    existing_approvals = db.scalars(select(Approval).where(Approval.decision_id == decision_id)).all()
-    for a in existing_approvals:
-        db.delete(a)
-    db.flush()
+    db["approvals"].delete_many({"decision_id": str(decision_id)})
 
-    # Create new approval steps based on workflow
-    steps = db.scalars(
-        select(ApprovalStep).where(ApprovalStep.workflow_id == wf.id).order_by(ApprovalStep.step_order)
-    ).all()
+    steps = find_many_docs(
+        db,
+        "approval_steps",
+        ApprovalStep,
+        {"workflow_id": wf.id},
+        sort=[("step_order", ASCENDING)],
+    )
 
     for idx, s in enumerate(steps):
         appr_status = "pending" if idx == 0 else "waiting"
-        appr = Approval(
-            decision_id=decision_id,
-            approval_step_id=s.id,
-            step_order=s.step_order,
-            step_name=s.name,
-            required_role_id=s.required_role_id,
-            status=appr_status,
+        insert_doc(
+            db,
+            "approvals",
+            Approval(
+                decision_id=decision_id,
+                approval_step_id=s.id,
+                step_order=s.step_order,
+                step_name=s.name,
+                required_role_id=s.required_role_id,
+                status=appr_status,
+            ),
         )
-        db.add(appr)
-
-    db.flush()
 
     create_decision_snapshot(db, decision_id, current_user.id, reason="Submitted for review")
     log_audit(
@@ -130,7 +138,6 @@ def submit_decision_for_review(db: Session, decision_id: UUID, current_user: Use
         decision_id=decision_id,
     )
 
-    # Notify Reviewers
     notify_users_with_role(
         db=db,
         role_codes=["reviewer", "administrator"],
@@ -145,24 +152,25 @@ def submit_decision_for_review(db: Session, decision_id: UUID, current_user: Use
 
 
 def approve_decision_step(
-    db: Session,
+    db: Database,
     decision_id: UUID,
     current_user: User,
     comment: str | None = None,
 ) -> Decision:
     """Approve the current active step in the decision approval pipeline."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Decision not found")
 
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     role_code = user_role.code if user_role else ""
 
-    # Find the current pending step
-    pending_step = db.scalar(
-        select(Approval)
-        .where(Approval.decision_id == decision_id, Approval.status == "pending")
-        .order_by(Approval.step_order)
+    pending_step = find_one_doc(
+        db,
+        "approvals",
+        Approval,
+        {"decision_id": decision_id, "status": "pending"},
+        sort=[("step_order", ASCENDING)],
     )
 
     if not pending_step:
@@ -171,32 +179,38 @@ def approve_decision_step(
             detail="No pending approval step found for this decision.",
         )
 
-    # Verify user has required role
-    req_role = db.scalar(select(Role).where(Role.id == pending_step.required_role_id))
+    req_role = find_one_doc(db, "roles", Role, {"_id": str(pending_step.required_role_id)})
     if role_code != "administrator" and (not req_role or req_role.code != role_code):
         raise HTTPException(
             status_code=status.HTTP_403_FORBIDDEN,
             detail=f"This approval step requires the '{req_role.name if req_role else 'higher'}' role.",
         )
 
-    # Mark current step as approved
     now = datetime.now(UTC)
-    pending_step.status = "approved"
-    pending_step.actor_id = current_user.id
-    pending_step.acted_at = now
-    pending_step.comment = comment
+    update_doc_fields(
+        db,
+        "approvals",
+        pending_step.id,
+        {
+            "status": "approved",
+            "actor_id": current_user.id,
+            "acted_at": now,
+            "comment": comment,
+        },
+    )
 
-    # Check for next step
-    next_step = db.scalar(
-        select(Approval)
-        .where(Approval.decision_id == decision_id, Approval.status == "waiting")
-        .order_by(Approval.step_order)
+    next_step = find_one_doc(
+        db,
+        "approvals",
+        Approval,
+        {"decision_id": decision_id, "status": "waiting"},
+        sort=[("step_order", ASCENDING)],
     )
 
     if next_step:
-        # Move to next tier (e.g. In Review -> In Approval)
-        next_step.status = "pending"
+        update_doc_fields(db, "approvals", next_step.id, {"status": "pending"})
         decision.status = "in_approval"
+        update_doc_fields(db, "decisions", decision_id, {"status": "in_approval"})
 
         create_decision_snapshot(
             db, decision_id, current_user.id, reason=f"Step '{pending_step.step_name}' approved by {role_code}"
@@ -211,7 +225,6 @@ def approve_decision_step(
             extra={"step_order": pending_step.step_order, "comment": comment},
         )
 
-        # Notify Managers
         notify_users_with_role(
             db=db,
             role_codes=["manager", "administrator"],
@@ -221,9 +234,14 @@ def approve_decision_step(
             decision_id=decision_id,
         )
     else:
-        # Final approval achieved
         decision.status = "approved"
         decision.implementation_status = "in_progress"
+        update_doc_fields(
+            db,
+            "decisions",
+            decision_id,
+            {"status": "approved", "implementation_status": "in_progress"},
+        )
 
         create_decision_snapshot(db, decision_id, current_user.id, reason="Final decision approval granted")
         log_audit(
@@ -236,7 +254,6 @@ def approve_decision_step(
             extra={"comment": comment},
         )
 
-        # Notify Decision Owner
         create_notification(
             db=db,
             user_id=decision.owner_id,
@@ -250,13 +267,13 @@ def approve_decision_step(
 
 
 def reject_decision(
-    db: Session,
+    db: Database,
     decision_id: UUID,
     current_user: User,
     comment: str | None = None,
 ) -> Decision:
     """Reject a decision in the approval workflow."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Decision not found")
 
@@ -266,7 +283,7 @@ def reject_decision(
             detail=f"Cannot reject decision in '{decision.status}' status.",
         )
 
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     role_code = user_role.code if user_role else ""
     if role_code not in ("reviewer", "manager", "administrator"):
         raise HTTPException(
@@ -274,17 +291,33 @@ def reject_decision(
             detail="Only designated reviewers, managers, or administrators can reject decisions.",
         )
 
-    pending_step = db.scalar(
-        select(Approval).where(Approval.decision_id == decision_id, Approval.status == "pending")
+    pending_step = find_one_doc(
+        db,
+        "approvals",
+        Approval,
+        {"decision_id": decision_id, "status": "pending"},
     )
     if pending_step:
-        pending_step.status = "rejected"
-        pending_step.actor_id = current_user.id
-        pending_step.acted_at = datetime.now(UTC)
-        pending_step.comment = comment
+        update_doc_fields(
+            db,
+            "approvals",
+            pending_step.id,
+            {
+                "status": "rejected",
+                "actor_id": current_user.id,
+                "acted_at": datetime.now(UTC),
+                "comment": comment,
+            },
+        )
 
     decision.status = "rejected"
     decision.implementation_status = "cancelled"
+    update_doc_fields(
+        db,
+        "decisions",
+        decision_id,
+        {"status": "rejected", "implementation_status": "cancelled"},
+    )
 
     create_decision_snapshot(db, decision_id, current_user.id, reason="Decision rejected")
     log_audit(
@@ -310,13 +343,13 @@ def reject_decision(
 
 
 def request_decision_changes(
-    db: Session,
+    db: Database,
     decision_id: UUID,
     current_user: User,
     comment: str | None = None,
 ) -> Decision:
     """Request modifications/changes on a decision."""
-    decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+    decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
     if not decision:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Decision not found")
 
@@ -326,7 +359,7 @@ def request_decision_changes(
             detail=f"Cannot request changes on decision in '{decision.status}' status.",
         )
 
-    user_role = db.scalar(select(Role).where(Role.id == current_user.role_id))
+    user_role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
     role_code = user_role.code if user_role else ""
     if role_code not in ("reviewer", "manager", "administrator"):
         raise HTTPException(
@@ -334,16 +367,27 @@ def request_decision_changes(
             detail="Only designated reviewers, managers, or administrators can request changes.",
         )
 
-    pending_step = db.scalar(
-        select(Approval).where(Approval.decision_id == decision_id, Approval.status == "pending")
+    pending_step = find_one_doc(
+        db,
+        "approvals",
+        Approval,
+        {"decision_id": decision_id, "status": "pending"},
     )
     if pending_step:
-        pending_step.status = "changes_requested"
-        pending_step.actor_id = current_user.id
-        pending_step.acted_at = datetime.now(UTC)
-        pending_step.comment = comment
+        update_doc_fields(
+            db,
+            "approvals",
+            pending_step.id,
+            {
+                "status": "changes_requested",
+                "actor_id": current_user.id,
+                "acted_at": datetime.now(UTC),
+                "comment": comment,
+            },
+        )
 
     decision.status = "changes_requested"
+    update_doc_fields(db, "decisions", decision_id, {"status": "changes_requested"})
 
     create_decision_snapshot(db, decision_id, current_user.id, reason="Changes requested")
     log_audit(

@@ -2,10 +2,11 @@ import os
 import re
 from pathlib import Path
 from uuid import UUID, uuid4
-from fastapi import UploadFile, HTTPException, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
 
+from fastapi import HTTPException, UploadFile, status
+from pymongo.database import Database
+
+from app.db.base import insert_doc
 from app.models.collaboration import Attachment
 from app.services.audit_service import log_audit
 
@@ -13,22 +14,21 @@ MAX_FILE_SIZE_BYTES = 25 * 1024 * 1024  # 25MB
 ALLOWED_EXTENSIONS = {
     ".pdf", ".doc", ".docx", ".xls", ".xlsx", ".ppt", ".pptx",
     ".png", ".jpg", ".jpeg", ".svg", ".gif",
-    ".txt", ".md", ".csv", ".json", ".zip"
+    ".txt", ".md", ".csv", ".json", ".zip",
 }
-STORAGE_DIR = (Path(__file__).resolve().parent.parent.parent / "storage" / "uploads")
+STORAGE_DIR = Path(__file__).resolve().parent.parent.parent / "storage" / "uploads"
 STORAGE_DIR.mkdir(parents=True, exist_ok=True)
-
 
 
 def sanitize_filename(filename: str) -> str:
     """Sanitize the uploaded filename to prevent directory traversal and special character attacks."""
     clean = os.path.basename(filename)
-    clean = re.sub(r'[^a-zA-Z0-9._-]', '_', clean)
+    clean = re.sub(r"[^a-zA-Z0-9._-]", "_", clean)
     return clean or "unnamed_file"
 
 
 def save_attachment(
-    db: Session,
+    db: Database,
     decision_id: UUID,
     user_id: UUID,
     file: UploadFile,
@@ -43,34 +43,34 @@ def save_attachment(
             detail=f"File extension '{ext}' is not permitted.",
         )
 
-    # Read content to check size
     file_bytes = file.file.read()
     byte_size = len(file_bytes)
 
     if byte_size > MAX_FILE_SIZE_BYTES:
         raise HTTPException(
             status_code=status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
-            detail=f"File exceeds maximum allowed size of 25MB.",
+            detail="File exceeds maximum allowed size of 25MB.",
         )
 
-    # Generate unique storage key
     unique_key = f"{uuid4()}_{safe_name}"
     target_path = STORAGE_DIR / unique_key
 
     with open(target_path, "wb") as f:
         f.write(file_bytes)
 
-    attachment = Attachment(
-        decision_id=decision_id,
-        uploaded_by_id=user_id,
-        file_name=safe_name,
-        content_type=file.content_type or "application/octet-stream",
-        byte_size=byte_size,
-        storage_backend="local",
-        storage_key=unique_key,
+    attachment = insert_doc(
+        db,
+        "attachments",
+        Attachment(
+            decision_id=decision_id,
+            uploaded_by_id=user_id,
+            file_name=safe_name,
+            content_type=file.content_type or "application/octet-stream",
+            byte_size=byte_size,
+            storage_backend="local",
+            storage_key=unique_key,
+        ),
     )
-    db.add(attachment)
-    db.flush()
 
     log_audit(
         db=db,

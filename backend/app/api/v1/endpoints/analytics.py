@@ -1,5 +1,5 @@
 from fastapi import APIRouter, Depends
-from sqlalchemy.orm import Session
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db
 from app.models.identity import User
@@ -12,7 +12,7 @@ router = APIRouter(prefix="/analytics", tags=["analytics"])
 @router.get("/overview", response_model=AnalyticsOverviewOut)
 def get_analytics(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> AnalyticsOverviewOut:
     """Retrieve full organizational analytics, trends, and distribution breakdowns."""
     overview = get_analytics_overview(db)

@@ -1,9 +1,7 @@
-from datetime import datetime, UTC
-from typing import Any
 from uuid import UUID
-from fastapi import APIRouter, Depends, HTTPException, Request, status
-from sqlalchemy import select
-from sqlalchemy.orm import Session
+
+from fastapi import APIRouter, Depends, Request, status
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db
 from app.core.exceptions import ConflictError, ForbiddenError, UnauthorizedError
@@ -14,10 +12,12 @@ from app.core.security import (
     hash_password,
     verify_password,
 )
+from app.db.base import ci_exact, find_one_doc, insert_doc, not_deleted, update_doc_fields
 from app.models.identity import Role, User, UserProfile
 from app.schemas.auth import (
     ChangePasswordRequest,
     RefreshTokenRequest,
+    RoleOut,
     Token,
     UserLogin,
     UserOut,
@@ -33,47 +33,49 @@ router = APIRouter(prefix="/auth", tags=["auth"])
 def register_user(
     data: UserRegister,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> UserOut:
     """Public registration. Automatically assigns the EMPLOYEE role."""
-    # Check if email already exists
-    existing = db.scalar(
-        select(User).where(func_lower := User.email.ilike(data.email.strip().lower()), User.deleted_at.is_(None))
-    )
+    normalized_email = data.email.strip().lower()
+    existing = find_one_doc(db, "users", User, not_deleted({"email": ci_exact(normalized_email)}))
     if existing:
         raise ConflictError(message="A user with this email address is already registered.")
 
-    # Find the employee system role
-    employee_role = db.scalar(select(Role).where(Role.code == "employee"))
+    employee_role = find_one_doc(db, "roles", Role, {"code": "employee"})
     if not employee_role:
-        # Create default employee role if missing
-        employee_role = Role(
-            code="employee",
-            name="Employee",
-            description="Standard employee with decision authoring access",
-            is_system=True,
+        employee_role = insert_doc(
+            db,
+            "roles",
+            Role(
+                code="employee",
+                name="Employee",
+                description="Standard employee with decision authoring access",
+                is_system=True,
+            ),
         )
-        db.add(employee_role)
-        db.flush()
 
-    new_user = User(
-        email=data.email.strip().lower(),
-        hashed_password=hash_password(data.password),
-        role_id=employee_role.id,
-        is_active=True,
+    new_user = insert_doc(
+        db,
+        "users",
+        User(
+            email=normalized_email,
+            hashed_password=hash_password(data.password),
+            role_id=employee_role.id,
+            is_active=True,
+        ),
     )
-    db.add(new_user)
-    db.flush()
 
-    profile = UserProfile(
-        user_id=new_user.id,
-        full_name=data.full_name.strip(),
-        job_title=data.job_title.strip() if data.job_title else None,
-        department=data.department.strip() if data.department else None,
-        phone=data.phone.strip() if data.phone else None,
+    profile = insert_doc(
+        db,
+        "user_profiles",
+        UserProfile(
+            user_id=new_user.id,
+            full_name=data.full_name.strip(),
+            job_title=data.job_title.strip() if data.job_title else None,
+            department=data.department.strip() if data.department else None,
+            phone=data.phone.strip() if data.phone else None,
+        ),
     )
-    db.add(profile)
-    db.flush()
 
     log_audit(
         db=db,
@@ -85,14 +87,12 @@ def register_user(
         user_agent=request.headers.get("user-agent"),
         extra={"email": new_user.email, "role": "employee"},
     )
-    db.commit()
-    db.refresh(new_user)
 
     return UserOut(
         id=new_user.id,
         email=new_user.email,
         role_id=new_user.role_id,
-        role=employee_role,
+        role=RoleOut.model_validate(employee_role),
         is_active=new_user.is_active,
         profile=UserProfileOut.model_validate(profile),
         created_at=new_user.created_at,
@@ -104,12 +104,10 @@ def register_user(
 def login(
     data: UserLogin,
     request: Request,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> Token:
     """Authenticate user with email and password, returning JWT access & refresh tokens."""
-    user = db.scalar(
-        select(User).where(User.email.ilike(data.email.strip().lower()), User.deleted_at.is_(None))
-    )
+    user = find_one_doc(db, "users", User, not_deleted({"email": ci_exact(data.email.strip().lower())}))
 
     ip = request.client.host if request.client else None
     agent = request.headers.get("user-agent")
@@ -126,13 +124,12 @@ def login(
                 user_agent=agent,
                 extra={"reason": "invalid_password"},
             )
-            db.commit()
         raise UnauthorizedError(message="Invalid email or password.")
 
     if not user.is_active:
         raise ForbiddenError(message="User account is inactive. Please contact your system administrator.")
 
-    role = db.scalar(select(Role).where(Role.id == user.role_id))
+    role = find_one_doc(db, "roles", Role, {"_id": str(user.role_id)})
     role_code = role.code if role else "employee"
 
     access_token = create_access_token(
@@ -151,7 +148,6 @@ def login(
         user_agent=agent,
         extra={"role": role_code},
     )
-    db.commit()
 
     return Token(access_token=access_token, refresh_token=refresh_token, token_type="bearer")
 
@@ -159,7 +155,7 @@ def login(
 @router.post("/refresh", response_model=Token)
 def refresh_token(
     data: RefreshTokenRequest,
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> Token:
     """Exchange a valid refresh token for a new access and refresh token pair."""
     try:
@@ -170,11 +166,11 @@ def refresh_token(
     except Exception:
         raise UnauthorizedError(message="Invalid or expired refresh token.")
 
-    user = db.scalar(select(User).where(User.id == user_id, User.deleted_at.is_(None)))
+    user = find_one_doc(db, "users", User, not_deleted({"_id": str(user_id)}))
     if not user or not user.is_active:
         raise UnauthorizedError(message="User account no longer valid or is inactive.")
 
-    role = db.scalar(select(Role).where(Role.id == user.role_id))
+    role = find_one_doc(db, "roles", Role, {"_id": str(user.role_id)})
     role_code = role.code if role else "employee"
 
     new_access = create_access_token(subject=user.id, extra={"role": role_code, "email": user.email})
@@ -185,17 +181,17 @@ def refresh_token(
 @router.get("/me", response_model=UserOut)
 def get_current_user_profile(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> UserOut:
     """Retrieve full profile and role information for currently authenticated user."""
-    role = db.scalar(select(Role).where(Role.id == current_user.role_id))
-    profile = db.scalar(select(UserProfile).where(UserProfile.user_id == current_user.id))
+    role = find_one_doc(db, "roles", Role, {"_id": str(current_user.role_id)})
+    profile = find_one_doc(db, "user_profiles", UserProfile, {"user_id": current_user.id})
 
     return UserOut(
         id=current_user.id,
         email=current_user.email,
         role_id=current_user.role_id,
-        role=role,
+        role=RoleOut.model_validate(role) if role else None,
         is_active=current_user.is_active,
         profile=UserProfileOut.model_validate(profile) if profile else None,
         created_at=current_user.created_at,
@@ -207,13 +203,13 @@ def get_current_user_profile(
 def change_password(
     data: ChangePasswordRequest,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> dict:
     """Change authenticated user password."""
     if not verify_password(data.old_password, current_user.hashed_password):
         raise UnauthorizedError(message="Current password does not match.")
 
-    current_user.hashed_password = hash_password(data.new_password)
+    update_doc_fields(db, "users", current_user.id, {"hashed_password": hash_password(data.new_password)})
     log_audit(
         db=db,
         action="password_change",
@@ -221,5 +217,4 @@ def change_password(
         entity_id=current_user.id,
         actor_id=current_user.id,
     )
-    db.commit()
     return {"status": "ok", "message": "Password changed successfully."}

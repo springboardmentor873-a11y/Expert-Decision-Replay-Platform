@@ -2,12 +2,25 @@ import axios from 'axios';
 
 /**
  * Normalizes the backend API base URL:
- * - Checks VITE_API_URL (primary) and VITE_API_BASE_URL (fallback).
- * - In local dev (empty), defaults to '/api/v1' (proxied via Vite).
- * - In production (e.g. 'https://expert-decision-replay-4b9m.vercel.app'),
- *   safely appends '/api/v1' without duplicating it if already present.
+ * - In local development (npm run dev / import.meta.env.DEV), defaults to '/api/v1'
+ *   which is proxied by Vite directly to http://localhost:8000.
+ * - In production (Vercel deployment / import.meta.env.PROD), reads VITE_API_URL
+ *   or VITE_API_BASE_URL (e.g. 'https://expert-decision-replay-4b9m.vercel.app')
+ *   and ensures '/api/v1' is appended without duplication.
  */
 const getApiBaseUrl = () => {
+  if (import.meta.env.DEV) {
+    // In local development, always route through Vite's local dev proxy to localhost:8000
+    // unless explicitly overridden by VITE_DEV_API_URL
+    const devUrl = import.meta.env.VITE_DEV_API_URL;
+    if (devUrl) {
+      const cleanUrl = devUrl.trim().replace(/\/+$/, '');
+      return cleanUrl.endsWith('/api/v1') ? cleanUrl : `${cleanUrl}/api/v1`;
+    }
+    return '/api/v1';
+  }
+
+  // In production builds (Vercel)
   const rawUrl = import.meta.env.VITE_API_URL || import.meta.env.VITE_API_BASE_URL || '';
   if (!rawUrl) {
     return '/api/v1';

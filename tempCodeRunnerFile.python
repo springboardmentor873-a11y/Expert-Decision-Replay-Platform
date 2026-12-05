@@ -1,0 +1,80 @@
+def segments(digit):
+    # Seven-segment layout: a, b, c, d, e, f, g
+    display = {
+        "0": set("abcdef"),
+        "1": set("bc"),
+        "2": set("abged"),
+        "3": set("abgcd"),
+        "4": set("fgbc"),
+        "5": set("afgcd"),
+        "6": set("afgecd"),
+        "7": set("abc"),
+        "8": set("abcdefg"),
+        "9": set("abfgcd"),
+    }
+    return display[digit]
+
+
+def differs_by_one_segment(time_a, time_b):
+    digits_a = time_a.replace(":", "")
+    digits_b = time_b.replace(":", "")
+
+    differences = 0
+
+    for digit_a, digit_b in zip(digits_a, digits_b):
+        differences += len(segments(digit_a) ^ segments(digit_b))
+
+    return differences == 1
+
+
+def clock_distance(position_a, position_b, positions_per_cycle):
+    difference = abs(position_a - position_b)
+    return min(difference, positions_per_cycle - difference)
+
+
+def main():
+    original_time = input().strip()
+    hour_cost, minute_cost = map(int, input().split())
+
+    original_hour = int(original_time[:2])
+    original_minute = int(original_time[3:])
+
+    # Convert the displayed hour to a position from 0 through 11.
+    original_hour_position = original_hour % 12
+
+    best_time = None
+    best_cost = None
+
+    for hour in range(1, 13):
+        for minute in range(60):
+            candidate_time = f"{hour:02d}:{minute:02d}"
+
+            if not differs_by_one_segment(original_time, candidate_time):
+                continue
+
+            candidate_hour_position = hour % 12
+
+            # Moving the hour hand one hour position takes 60 minutes.
+            hour_minutes_moved = (
+                clock_distance(original_hour_position, candidate_hour_position, 12) * 60
+            )
+
+            minute_marks_moved = clock_distance(original_minute, minute, 60)
+
+            total_cost = (
+                hour_minutes_moved * hour_cost
+                + minute_marks_moved * minute_cost
+            )
+
+            if best_cost is None or total_cost < best_cost:
+                best_cost = total_cost
+                best_time = candidate_time
+
+    if best_time is None:
+        print("No closest valid time possible")
+    else:
+        print(best_time)
+
+
+if __name__ == "__main__":
+    main()

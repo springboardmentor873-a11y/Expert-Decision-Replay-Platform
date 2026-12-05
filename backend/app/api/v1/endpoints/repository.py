@@ -1,14 +1,23 @@
-import os
-from datetime import datetime, timedelta, UTC
+from datetime import UTC, datetime, timedelta
+from typing import Any
 from uuid import UUID
-from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile, status
-from sqlalchemy import select, or_, func
-from sqlalchemy.orm import Session
+
+from fastapi import APIRouter, Depends, File, Query, UploadFile, status
+from pymongo import ASCENDING, DESCENDING
+from pymongo.database import Database
 
 from app.api.deps import get_current_user, get_db
 from app.core.exceptions import NotFoundError
-from app.models.collaboration import Attachment, AuditLog, Notification
-from app.models.decision import Alternative, Decision, Stakeholder
+from app.db.base import (
+    ci_contains,
+    ci_endswith,
+    ensure_utc,
+    find_many_docs,
+    find_one_doc,
+    not_deleted,
+)
+from app.models.collaboration import Attachment
+from app.models.decision import Decision, Stakeholder
 from app.models.identity import Role, Team, TeamMember, User, UserProfile
 from app.models.taxonomy import DecisionCategory, DecisionTag, DecisionTagLink
 from app.schemas.decision import DecisionOut
@@ -25,7 +34,6 @@ from app.schemas.repository import (
 from app.services.audit_service import log_audit
 from app.services.decision_service import build_decision_out
 from app.services.file_service import save_attachment
-from app.services.notification_service import notify_decision_stakeholders
 
 router = APIRouter(prefix="/repository", tags=["knowledge repository"])
 
@@ -38,48 +46,28 @@ def get_file_extension(filename: str) -> str:
 @router.get("/summary", response_model=RepositorySummaryOut)
 def get_repository_summary(
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> RepositorySummaryOut:
     """Get aggregated metrics, popular topics, recent activity, and insights for Knowledge Repository."""
-    # Counts
-    total_docs = db.scalar(
-        select(func.count(Attachment.id)).where(Attachment.deleted_at.is_(None))
-    ) or 0
-
-    decisions_count = db.scalar(
-        select(func.count(Decision.id)).where(Decision.deleted_at.is_(None))
-    ) or 0
-
-    # Decision documents (attachments with a decision_id)
-    decision_docs_count = db.scalar(
-        select(func.count(Attachment.id)).where(
-            Attachment.deleted_at.is_(None), Attachment.decision_id.is_not(None)
-        )
-    ) or 0
-
-    teams_count = db.scalar(
-        select(func.count(func.distinct(Team.id))).where(Team.deleted_at.is_(None))
-    ) or 0
+    total_docs = db["attachments"].count_documents({"deleted_at": None})
+    decisions_count = db["decisions"].count_documents({"deleted_at": None})
+    decision_docs_count = db["attachments"].count_documents(
+        {"deleted_at": None, "decision_id": {"$ne": None}}
+    )
+    teams_count = db["teams"].count_documents({"deleted_at": None})
 
     thirty_days_ago = datetime.now(UTC) - timedelta(days=30)
-    recent_docs_count = db.scalar(
-        select(func.count(Attachment.id)).where(
-            Attachment.deleted_at.is_(None), Attachment.created_at >= thirty_days_ago
-        )
-    ) or 0
-    recent_decisions_count = db.scalar(
-        select(func.count(Decision.id)).where(
-            Decision.deleted_at.is_(None), Decision.created_at >= thirty_days_ago
-        )
-    ) or 0
+    recent_docs_count = db["attachments"].count_documents(
+        {"deleted_at": None, "created_at": {"$gte": thirty_days_ago}}
+    )
+    recent_decisions_count = db["decisions"].count_documents(
+        {"deleted_at": None, "created_at": {"$gte": thirty_days_ago}}
+    )
 
-    # Popular topics
-    tags = db.scalars(select(DecisionTag).limit(10)).all()
+    tags = find_many_docs(db, "decision_tags", DecisionTag, not_deleted(), limit=10)
     popular_topics = []
     for t in tags:
-        usage = db.scalar(
-            select(func.count(DecisionTagLink.decision_id)).where(DecisionTagLink.tag_id == t.id)
-        ) or 0
+        usage = db["decision_tag_links"].count_documents({"tag_id": str(t.id)})
         popular_topics.append(
             RepositoryTopicOut(name=t.name, count=usage, trend=f"+{10 + (usage * 4)}%")
         )
@@ -94,18 +82,19 @@ def get_repository_summary(
             RepositoryTopicOut(name="Compliance", count=5, trend="+5%"),
         ]
 
-    # Recent Activity
-    recent_activity = []
-    recent_attachments = db.scalars(
-        select(Attachment)
-        .where(Attachment.deleted_at.is_(None))
-        .order_by(Attachment.created_at.desc())
-        .limit(5)
-    ).all()
+    recent_activity: list[RepositoryActivityOut] = []
+    recent_attachments = find_many_docs(
+        db,
+        "attachments",
+        Attachment,
+        not_deleted(),
+        sort=[("created_at", DESCENDING)],
+        limit=5,
+    )
 
     for att in recent_attachments:
-        uploader = db.scalar(select(User).where(User.id == att.uploaded_by_id))
-        prof = db.scalar(select(UserProfile).where(UserProfile.user_id == att.uploaded_by_id)) if uploader else None
+        uploader = find_one_doc(db, "users", User, {"_id": str(att.uploaded_by_id)})
+        prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": att.uploaded_by_id}) if uploader else None
         user_name = prof.full_name if prof else (uploader.email if uploader else "System")
         recent_activity.append(
             RepositoryActivityOut(
@@ -119,17 +108,18 @@ def get_repository_summary(
             )
         )
 
-    # If few attachments, supplement with recent decisions
     if len(recent_activity) < 5:
-        recent_decs = db.scalars(
-            select(Decision)
-            .where(Decision.deleted_at.is_(None))
-            .order_by(Decision.created_at.desc())
-            .limit(5 - len(recent_activity))
-        ).all()
+        recent_decs = find_many_docs(
+            db,
+            "decisions",
+            Decision,
+            not_deleted(),
+            sort=[("created_at", DESCENDING)],
+            limit=5 - len(recent_activity),
+        )
         for d in recent_decs:
-            owner = db.scalar(select(User).where(User.id == d.owner_id))
-            prof = db.scalar(select(UserProfile).where(UserProfile.user_id == d.owner_id)) if owner else None
+            owner = find_one_doc(db, "users", User, {"_id": str(d.owner_id)})
+            prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": d.owner_id}) if owner else None
             user_name = prof.full_name if prof else (owner.email if owner else "Author")
             recent_activity.append(
                 RepositoryActivityOut(
@@ -143,10 +133,8 @@ def get_repository_summary(
                 )
             )
 
-    # Sort activity by timestamp desc
     recent_activity.sort(key=lambda x: x.timestamp, reverse=True)
 
-    # Related Insights
     related_insights = [
         RepositoryInsightOut(
             title="Standardized Architecture Evaluations",
@@ -179,65 +167,77 @@ def get_repository_summary(
     )
 
 
+def _get_decision_tag_names(db: Database, decision_id: UUID) -> list[str]:
+    links = find_many_docs(db, "decision_tag_links", DecisionTagLink, {"decision_id": decision_id})
+    if not links:
+        return []
+    tag_ids = [str(l.tag_id) for l in links]
+    tags = find_many_docs(db, "decision_tags", DecisionTag, {"_id": {"$in": tag_ids}})
+    return [t.name for t in tags]
+
+
 @router.get("/documents", response_model=list[RepositoryDocumentOut])
 def list_repository_documents(
     search: str | None = None,
     team_id: UUID | None = None,
     file_type: str | None = None,
     tag: str | None = None,
-    sort_by: str = "newest",  # newest, oldest, name, size
+    sort_by: str = "newest",
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[RepositoryDocumentOut]:
     """List documents and case files stored in the Knowledge Repository with rich filters."""
-    query = select(Attachment).where(Attachment.deleted_at.is_(None))
+    query: dict[str, Any] = not_deleted()
 
     if search:
-        s = f"%{search.strip()}%"
-        query = query.outerjoin(Decision, Decision.id == Attachment.decision_id).where(
-            or_(
-                Attachment.file_name.ilike(s),
-                Decision.title.ilike(s),
-            )
-        )
+        pattern = ci_contains(search)
+        matching_decs = find_many_docs(db, "decisions", Decision, {"title": pattern})
+        matching_dec_ids = [str(d.id) for d in matching_decs]
+        or_clauses: list[dict[str, Any]] = [{"file_name": pattern}]
+        if matching_dec_ids:
+            or_clauses.append({"decision_id": {"$in": matching_dec_ids}})
+        query["$or"] = or_clauses
 
     if file_type and file_type.lower() != "all":
         ft = file_type.lower().strip(".")
-        query = query.where(Attachment.file_name.ilike(f"%.{ft}"))
+        query["file_name"] = ci_endswith(f".{ft}")
 
     if team_id:
-        query = query.join(Decision, Decision.id == Attachment.decision_id).where(
-            Decision.team_id == team_id
-        )
+        team_decs = find_many_docs(db, "decisions", Decision, not_deleted({"team_id": team_id}))
+        team_dec_ids = [str(d.id) for d in team_decs]
+        if not team_dec_ids:
+            return []
+        query["decision_id"] = {"$in": team_dec_ids}
 
     if sort_by == "oldest":
-        query = query.order_by(Attachment.created_at.asc())
+        sort_spec = [("created_at", ASCENDING)]
     elif sort_by == "name":
-        query = query.order_by(Attachment.file_name.asc())
+        sort_spec = [("file_name", ASCENDING)]
     elif sort_by == "size":
-        query = query.order_by(Attachment.byte_size.desc())
-    else:  # newest
-        query = query.order_by(Attachment.created_at.desc())
+        sort_spec = [("byte_size", DESCENDING)]
+    else:
+        sort_spec = [("created_at", DESCENDING)]
 
-    attachments = db.scalars(query.offset(skip).limit(limit)).all()
+    attachments = find_many_docs(
+        db,
+        "attachments",
+        Attachment,
+        query,
+        sort=sort_spec,
+        skip=skip,
+        limit=limit,
+    )
     results = []
     for att in attachments:
-        decision = db.scalar(select(Decision).where(Decision.id == att.decision_id)) if att.decision_id else None
-        team = db.scalar(select(Team).where(Team.id == decision.team_id)) if decision and decision.team_id else None
-        uploader = db.scalar(select(User).where(User.id == att.uploaded_by_id)) if att.uploaded_by_id else None
-        prof = db.scalar(select(UserProfile).where(UserProfile.user_id == att.uploaded_by_id)) if uploader else None
+        decision = find_one_doc(db, "decisions", Decision, {"_id": str(att.decision_id)}) if att.decision_id else None
+        team = find_one_doc(db, "teams", Team, {"_id": str(decision.team_id)}) if decision and decision.team_id else None
+        uploader = find_one_doc(db, "users", User, {"_id": str(att.uploaded_by_id)}) if att.uploaded_by_id else None
+        prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": att.uploaded_by_id}) if uploader else None
         user_name = prof.full_name if prof else (uploader.email if uploader else "Knowledge Base")
 
-        tags = []
-        if decision:
-            tag_links = db.scalars(
-                select(DecisionTag.name)
-                .join(DecisionTagLink, DecisionTagLink.tag_id == DecisionTag.id)
-                .where(DecisionTagLink.decision_id == decision.id)
-            ).all()
-            tags = list(tag_links)
+        tags = _get_decision_tag_names(db, decision.id) if decision else []
 
         results.append(
             RepositoryDocumentOut(
@@ -256,22 +256,21 @@ def list_repository_documents(
             )
         )
 
-    # If no attachments in database yet, generate rich case document representation from existing decisions
     if not results and not search and not file_type:
-        decisions = db.scalars(
-            select(Decision).where(Decision.deleted_at.is_(None)).order_by(Decision.created_at.desc()).limit(10)
-        ).all()
+        decisions = find_many_docs(
+            db,
+            "decisions",
+            Decision,
+            not_deleted(),
+            sort=[("created_at", DESCENDING)],
+            limit=10,
+        )
         for idx, d in enumerate(decisions):
-            owner = db.scalar(select(User).where(User.id == d.owner_id)) if d.owner_id else None
-            prof = db.scalar(select(UserProfile).where(UserProfile.user_id == d.owner_id)) if owner else None
+            owner = find_one_doc(db, "users", User, {"_id": str(d.owner_id)}) if d.owner_id else None
+            prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": d.owner_id}) if owner else None
             user_name = prof.full_name if prof else (owner.email if owner else "Author")
-            team = db.scalar(select(Team).where(Team.id == d.team_id)) if d.team_id else None
-
-            tag_names = db.scalars(
-                select(DecisionTag.name)
-                .join(DecisionTagLink, DecisionTagLink.tag_id == DecisionTag.id)
-                .where(DecisionTagLink.decision_id == d.id)
-            ).all()
+            team = find_one_doc(db, "teams", Team, {"_id": str(d.team_id)}) if d.team_id else None
+            tag_names = _get_decision_tag_names(db, d.id)
 
             doc_exts = ["pdf", "docx", "pptx", "xlsx"]
             doc_ext = doc_exts[idx % len(doc_exts)]
@@ -287,7 +286,7 @@ def list_repository_documents(
                     decision_id=d.id,
                     decision_title=d.title,
                     team_name=team.name if team else "Platform Engineering",
-                    tags=list(tag_names) if tag_names else ["Specification", "Architecture"],
+                    tags=tag_names if tag_names else ["Specification", "Architecture"],
                     download_url=f"/api/v1/reports/decision/{d.id}/pdf",
                 )
             )
@@ -300,32 +299,26 @@ def upload_repository_document(
     file: UploadFile = File(...),
     decision_id: UUID | None = None,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> RepositoryDocumentOut:
     """Upload a new document directly into the knowledge repository."""
-    # Find decision or assign to latest decision
     target_decision_id = decision_id
     if not target_decision_id:
-        first_dec = db.scalar(select(Decision).where(Decision.deleted_at.is_(None)).order_by(Decision.created_at.desc()))
+        first_dec = find_one_doc(
+            db, "decisions", Decision, not_deleted(), sort=[("created_at", DESCENDING)]
+        )
         if first_dec:
             target_decision_id = first_dec.id
         else:
             raise NotFoundError(message="Please create a decision first before uploading repository documents.")
 
     att = save_attachment(db=db, decision_id=target_decision_id, user_id=current_user.id, file=file)
-    db.commit()
-    db.refresh(att)
 
-    decision = db.scalar(select(Decision).where(Decision.id == target_decision_id))
-    team = db.scalar(select(Team).where(Team.id == decision.team_id)) if decision and decision.team_id else None
-    prof = db.scalar(select(UserProfile).where(UserProfile.user_id == current_user.id))
+    decision = find_one_doc(db, "decisions", Decision, {"_id": str(target_decision_id)})
+    team = find_one_doc(db, "teams", Team, {"_id": str(decision.team_id)}) if decision and decision.team_id else None
+    prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": current_user.id})
     user_name = prof.full_name if prof else current_user.email
-
-    tag_links = db.scalars(
-        select(DecisionTag.name)
-        .join(DecisionTagLink, DecisionTagLink.tag_id == DecisionTag.id)
-        .where(DecisionTagLink.decision_id == target_decision_id)
-    ).all() if target_decision_id else []
+    tag_links = _get_decision_tag_names(db, target_decision_id) if target_decision_id else []
 
     log_audit(
         db=db,
@@ -348,7 +341,7 @@ def upload_repository_document(
         decision_id=att.decision_id,
         decision_title=decision.title if decision else "Knowledge Repository",
         team_name=team.name if team else "General Architecture",
-        tags=list(tag_links) if tag_links else ["KnowledgeBase"],
+        tags=tag_links if tag_links else ["KnowledgeBase"],
         download_url=f"/api/v1/attachments/{att.id}/download",
     )
 
@@ -357,18 +350,16 @@ def upload_repository_document(
 def get_knowledge_graph(
     decision_id: UUID | None = None,
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> KnowledgeGraphOut:
     """Generate structured nodes and links for the interactive Knowledge Graph."""
     decision = None
     if decision_id:
-        decision = db.scalar(select(Decision).where(Decision.id == decision_id, Decision.deleted_at.is_(None)))
+        decision = find_one_doc(db, "decisions", Decision, not_deleted({"_id": str(decision_id)}))
 
     if not decision:
-        decision = db.scalar(
-            select(Decision)
-            .where(Decision.deleted_at.is_(None))
-            .order_by(Decision.created_at.desc())
+        decision = find_one_doc(
+            db, "decisions", Decision, not_deleted(), sort=[("created_at", DESCENDING)]
         )
 
     if not decision:
@@ -377,15 +368,15 @@ def get_knowledge_graph(
     nodes: list[KnowledgeGraphNode] = []
     links: list[KnowledgeGraphLink] = []
 
-    # 0. Resolvers
-    team = db.scalar(select(Team).where(Team.id == decision.team_id)) if decision.team_id else None
+    team = find_one_doc(db, "teams", Team, {"_id": str(decision.team_id)}) if decision.team_id else None
     team_name = team.name if team else "Platform Engineering"
 
-    owner = db.scalar(select(User).where(User.id == decision.owner_id)) if decision.owner_id else None
-    prof = db.scalar(select(UserProfile).where(UserProfile.user_id == decision.owner_id)) if owner else None
+    owner = find_one_doc(db, "users", User, {"_id": str(decision.owner_id)}) if decision.owner_id else None
+    prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": decision.owner_id}) if owner else None
+    owner_role = find_one_doc(db, "roles", Role, {"_id": str(owner.role_id)}) if owner else None
     owner_name = prof.full_name if prof else (owner.email if owner else "Lead Architect")
 
-    cat = db.scalar(select(DecisionCategory).where(DecisionCategory.id == decision.category_id)) if decision.category_id else None
+    cat = find_one_doc(db, "decision_categories", DecisionCategory, {"_id": str(decision.category_id)}) if decision.category_id else None
     cat_name = cat.name if cat else "Enterprise Strategy"
 
     # 1. Center Decision Node
@@ -417,22 +408,22 @@ def get_knowledge_graph(
     # 2. Team Node
     team_members_list = []
     if team:
-        members_query = (
-            select(TeamMember, User, UserProfile, Role)
-            .join(User, TeamMember.user_id == User.id)
-            .join(UserProfile, UserProfile.user_id == User.id, isouter=True)
-            .join(Role, User.role_id == Role.id)
-            .where(TeamMember.team_id == team.id, User.deleted_at.is_(None))
-        )
-        members_data = db.execute(members_query).all()
-        for row in members_data:
-            team_members_list.append({
-                "user_id": str(row[1].id),
-                "full_name": row[2].full_name if row[2] else row[1].email,
-                "email": row[1].email,
-                "role_code": row[3].code,
-                "job_title": row[2].job_title if row[2] else "Software Engineer",
-            })
+        tms = find_many_docs(db, "team_members", TeamMember, {"team_id": team.id})
+        for tm in tms:
+            u = find_one_doc(db, "users", User, not_deleted({"_id": str(tm.user_id)}))
+            if not u:
+                continue
+            u_prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": u.id})
+            u_role = find_one_doc(db, "roles", Role, {"_id": str(u.role_id)})
+            team_members_list.append(
+                {
+                    "user_id": str(u.id),
+                    "full_name": u_prof.full_name if u_prof else u.email,
+                    "email": u.email,
+                    "role_code": u_role.code if u_role else "employee",
+                    "job_title": u_prof.job_title if u_prof else "Software Engineer",
+                }
+            )
 
     team_node_id = f"team_{team.id if team else 'default'}"
     nodes.append(
@@ -464,28 +455,28 @@ def get_knowledge_graph(
     )
 
     # 3. People / Stakeholder Nodes
-    stakeholders = db.scalars(
-        select(Stakeholder).where(Stakeholder.decision_id == decision.id, Stakeholder.deleted_at.is_(None)).limit(3)
-    ).all()
+    stakeholders = find_many_docs(
+        db, "stakeholders", Stakeholder, not_deleted({"decision_id": decision.id}), limit=3
+    )
 
     if stakeholders:
         for s in stakeholders:
             s_node_id = f"person_{s.id}"
-            s_user = db.scalar(select(User).where(User.id == s.user_id)) if s.user_id else None
-            s_prof = db.scalar(select(UserProfile).where(UserProfile.user_id == s.user_id)) if s_user else None
-            s_role = db.scalar(select(Role).where(Role.id == s_user.role_id)) if s_user else None
-            
+            s_user = find_one_doc(db, "users", User, {"_id": str(s.user_id)}) if s.user_id else None
+            s_prof = find_one_doc(db, "user_profiles", UserProfile, {"user_id": s.user_id}) if s_user else None
+            s_role = find_one_doc(db, "roles", Role, {"_id": str(s_user.role_id)}) if s_user else None
+
             nodes.append(
                 KnowledgeGraphNode(
                     id=s_node_id,
-                    label=s.display_name if hasattr(s, 'display_name') else "Stakeholder",
+                    label=s.display_name,
                     type="person",
-                    subLabel=s.stakeholder_role if hasattr(s, 'stakeholder_role') else "Stakeholder",
+                    subLabel=s.stakeholder_role or "Stakeholder",
                     color="#059669",
                     icon="UserCheck",
                     metadata={
                         "user_id": str(s.user_id) if s.user_id else None,
-                        "name": s.display_name if hasattr(s, 'display_name') else "Stakeholder",
+                        "name": s.display_name,
                         "email": s_user.email if s_user else f"{s.display_name.lower().replace(' ', '.')}@enterprise.org",
                         "role": s_role.code if s_role else "employee",
                         "job_title": s_prof.job_title if s_prof else (s.stakeholder_role or "Stakeholder"),
@@ -518,7 +509,7 @@ def get_knowledge_graph(
                     "user_id": str(owner.id) if owner else None,
                     "name": owner_name,
                     "email": owner.email if owner else "architect@enterprise.org",
-                    "role": owner.role.code if (owner and owner.role) else "employee",
+                    "role": owner_role.code if owner_role else "employee",
                     "department": prof.department if (prof and prof.department) else "Architecture & Engineering",
                     "job_title": prof.job_title if (prof and prof.job_title) else "Principal Systems Architect",
                     "decision_id": str(decision.id),
@@ -537,9 +528,9 @@ def get_knowledge_graph(
         )
 
     # 4. Documents / Attachments
-    attachments = db.scalars(
-        select(Attachment).where(Attachment.decision_id == decision.id, Attachment.deleted_at.is_(None)).limit(2)
-    ).all()
+    attachments = find_many_docs(
+        db, "attachments", Attachment, not_deleted({"decision_id": decision.id}), limit=2
+    )
 
     if attachments:
         for att in attachments:
@@ -631,12 +622,13 @@ def get_knowledge_graph(
     )
 
     # 6. Topics / Tags
-    tags = db.scalars(
-        select(DecisionTag)
-        .join(DecisionTagLink, DecisionTagLink.tag_id == DecisionTag.id)
-        .where(DecisionTagLink.decision_id == decision.id)
-        .limit(2)
-    ).all()
+    tag_links = find_many_docs(
+        db, "decision_tag_links", DecisionTagLink, {"decision_id": decision.id}, limit=2
+    )
+    tags = []
+    if tag_links:
+        t_ids = [str(tl.tag_id) for tl in tag_links]
+        tags = find_many_docs(db, "decision_tags", DecisionTag, {"_id": {"$in": t_ids}})
 
     if tags:
         for t in tags:
@@ -740,54 +732,69 @@ def search_repository(
     stakeholder_user_id: UUID | None = None,
     date_from: datetime | None = None,
     date_to: datetime | None = None,
-    sort_by: str = "newest",  # "newest", "oldest", "title"
+    sort_by: str = "newest",
     skip: int = Query(default=0, ge=0),
     limit: int = Query(default=50, ge=1, le=100),
     current_user: User = Depends(get_current_user),
-    db: Session = Depends(get_db),
+    db: Database = Depends(get_db),
 ) -> list[DecisionOut]:
     """Knowledge repository faceted search across all organizational decisions."""
-    query = select(Decision).where(Decision.deleted_at.is_(None))
+    query: dict[str, Any] = not_deleted()
+    allowed_ids: set[str] | None = None
 
     if category_id:
-        query = query.where(Decision.category_id == category_id)
+        query["category_id"] = category_id
 
     if status:
-        query = query.where(Decision.status == status)
+        query["status"] = status
 
     if tag_id:
-        query = query.join(DecisionTagLink, DecisionTagLink.decision_id == Decision.id).where(
-            DecisionTagLink.tag_id == tag_id
-        )
+        links = find_many_docs(db, "decision_tag_links", DecisionTagLink, {"tag_id": tag_id})
+        tag_dec_ids = {str(l.decision_id) for l in links}
+        allowed_ids = tag_dec_ids if allowed_ids is None else allowed_ids.intersection(tag_dec_ids)
 
     if stakeholder_user_id:
-        query = query.join(Stakeholder, Stakeholder.decision_id == Decision.id).where(
-            Stakeholder.user_id == stakeholder_user_id,
-            Stakeholder.deleted_at.is_(None),
+        st_rows = find_many_docs(
+            db, "stakeholders", Stakeholder, not_deleted({"user_id": stakeholder_user_id})
         )
+        st_dec_ids = {str(s.decision_id) for s in st_rows}
+        allowed_ids = st_dec_ids if allowed_ids is None else allowed_ids.intersection(st_dec_ids)
 
-    if date_from:
-        query = query.where(Decision.created_at >= date_from)
-    if date_to:
-        query = query.where(Decision.created_at <= date_to)
+    if allowed_ids is not None:
+        if not allowed_ids:
+            return []
+        query["_id"] = {"$in": list(allowed_ids)}
+
+    if date_from or date_to:
+        date_filter: dict[str, Any] = {}
+        if date_from:
+            date_filter["$gte"] = ensure_utc(date_from)
+        if date_to:
+            date_filter["$lte"] = ensure_utc(date_to)
+        query["created_at"] = date_filter
 
     if search:
-        s = f"%{search.strip()}%"
-        query = query.where(
-            or_(
-                Decision.title.ilike(s),
-                Decision.problem_statement.ilike(s),
-                Decision.outcome_summary.ilike(s),
-            )
-        )
+        pattern = ci_contains(search)
+        query["$or"] = [
+            {"title": pattern},
+            {"problem_statement": pattern},
+            {"outcome_summary": pattern},
+        ]
 
     if sort_by == "oldest":
-        query = query.order_by(Decision.created_at.asc())
+        sort_spec = [("created_at", ASCENDING)]
     elif sort_by == "title":
-        query = query.order_by(Decision.title.asc())
-    else:  # newest
-        query = query.order_by(Decision.created_at.desc())
+        sort_spec = [("title", ASCENDING)]
+    else:
+        sort_spec = [("created_at", DESCENDING)]
 
-    decisions = db.scalars(query.offset(skip).limit(limit)).all()
+    decisions = find_many_docs(
+        db,
+        "decisions",
+        Decision,
+        query,
+        sort=sort_spec,
+        skip=skip,
+        limit=limit,
+    )
     return [build_decision_out(db, d) for d in decisions]
-
